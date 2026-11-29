@@ -63,6 +63,7 @@
     <Compile Include="SettingsForm.cs">
       <SubType>Form</SubType>
     </Compile>
+    <Compile Include="TabBarCoordinator.cs" />
     <Compile Include="TabStripControl.cs" />
     <Compile Include="HostAdapter.cs" />
     <Compile Include="TabBarForm.cs">

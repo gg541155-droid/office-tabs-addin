@@ -1,0 +1,1219 @@
+// TabBarCoordinator.cs
+// Original clean-room code for the "Office Tabs" add-in (v2.3.1).
+//
+// THE PER-FRAME BAR COORDINATOR. Up to v2.3 there was ONE TabBarForm
+// that MIGRATED between document windows: every tab switch detached
+// it from the old window (restoring shifted children) and re-embedded
+// it into the new one — the root cause of the switch lag, the flicker
+// and the grey/blank document area the user filmed (a window whose
+// inner document window had been COM-hidden could be brought forward
+// permanently unpainted).
+//
+// v2.3.1 architecture:
+//   * ONE TabBarForm PER host top-level frame window, created by this
+//     coordinator when the frame first appears, embedded ONCE, and
+//     disposed when its document closes. Bars never migrate, so a
+//     switch performs NO docking work at all.
+//   * FRAME-LEVEL single-window mode: visibility is managed on each
+//     document's TOP-LEVEL frame (ShowWindow SW_HIDE / SW_SHOW), so a
+//     hidden document has NO taskbar button and NO taskbar thumbnail
+//     and cannot be Alt+Tab-ed to — the host shows exactly ONE
+//     taskbar entry, like the reference product. Inner document
+//     windows stay ALWAYS visible, so any window the user can bring
+//     forward is always fully painted.
+//   * The legacy COM inner-window hiding survives ONLY as a
+//     per-document fallback for a document whose frame handle cannot
+//     be resolved; the engaged mode is logged to ribbon.log.
+//   * INSTANT SWITCH: SW_SHOW target frame -> COM-activate the
+//     document -> SW_HIDE the previous frame -> force a full repaint
+//     of the target. The strip's slide animation runs afterwards,
+//     purely cosmetically, inside the now-visible bar.
+//   * REPAINT GUARANTEE: after a bar first embeds into a frame, after
+//     every frame show and after every switch, the frame and all its
+//     children are force-repainted (RedrawWindow). No WM_SETREDRAW
+//     freezing anywhere in this path (restore-in-finally bugs were
+//     part of the grey-screen story).
+//
+// This class owns ALL shared state (document ordering, favorites,
+// recently-closed stack, session bookkeeping) and every document
+// action; TabBarForm is now a per-frame view that delegates to it.
+// FavoritesManagerForm also delegates here (not to a single bar).
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace OfficeTabsAddin
+{
+    public sealed class TabBarCoordinator
+    {
+        private readonly HostAdapter _adapter;
+        private readonly TabSettings _settings;
+
+        // Per-frame bars, keyed by the frame's HWND.
+        private readonly Dictionary<IntPtr, TabBarForm> _bars = new Dictionary<IntPtr, TabBarForm>();
+
+        // Last resolved frame per document key (IntPtr.Zero = unresolved).
+        private readonly Dictionary<string, IntPtr> _docFrames =
+            new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
+
+        // Frames WE hid with SW_HIDE. Only these are ever re-shown by
+        // us, and UnhideAllFrames() restores exactly this set — a
+        // hidden frame can never be orphaned by the add-in.
+        private readonly HashSet<IntPtr> _hiddenFrames = new HashSet<IntPtr>();
+
+        // Legacy COM fallback bookkeeping (frameless documents only).
+        private readonly Dictionary<string, bool> _comVisState =
+            new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _comHiddenDocs =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // Shared tab state (was per-form state in the single-bar era).
+        private readonly List<string> _displayOrder = new List<string>();
+        private List<DocItem> _orderedDocs = new List<DocItem>();
+        private List<TabVisual> _visuals = new List<TabVisual>();
+        private string _signature = string.Empty;
+        private HashSet<string> _lastDocKeys;
+        private FavoritesFile _favorites;
+        private IntPtr _activeFrame = IntPtr.Zero;
+        private bool _loggedFrameMode;
+        private bool _loggedComMode;
+
+        /// <summary>Raised after any favorites change so Connect can refresh the ribbon menus.</summary>
+        public event Action FavoritesChanged;
+
+        public TabBarCoordinator(HostAdapter adapter, TabSettings settings)
+        {
+            if (adapter == null) throw new ArgumentNullException("adapter");
+            _adapter = adapter;
+            _settings = settings ?? new TabSettings();
+        }
+
+        public HostAdapter Adapter { get { return _adapter; } }
+        public TabSettings Settings { get { return _settings; } }
+        public List<DocItem> OrderedDocs { get { return _orderedDocs; } }
+
+        /// <summary>Scope key for this host's own favorites.</summary>
+        public string HostScope { get { return _adapter.Kind.ToString(); } }
+
+        // ------------------------------------------------------------------
+        // Pulse: one full reconcile cycle (documents -> frames ->
+        // visibility -> bars -> strips). Driven by Connect exactly like
+        // the old DockToHost + RefreshTabs pair, at the same cadence.
+        // ------------------------------------------------------------------
+
+        public void Pulse(IntPtr activeFrameHint)
+        {
+            UpdateDocuments(false);
+        }
+
+        /// <summary>Compatibility entry point for the old per-bar refresh calls.</summary>
+        public void RefreshTabs(bool force)
+        {
+            UpdateDocuments(force);
+        }
+
+        private void UpdateDocuments(bool force)
+        {
+            List<DocItem> docs;
+            try { docs = _adapter.GetDocuments(); }
+            catch (Exception) { return; }
+
+            ResolveFrames(docs);
+            ApplyVisibility(docs);
+            ReconcileBars(docs);
+            RenderIfChanged(docs, force);
+        }
+
+        private IntPtr FrameOf(DocItem doc)
+        {
+            if (doc == null) return IntPtr.Zero;
+            IntPtr frame;
+            return _docFrames.TryGetValue(doc.Key, out frame) ? frame : IntPtr.Zero;
+        }
+
+        private DocItem DocForFrame(IntPtr frame)
+        {
+            if (frame == IntPtr.Zero) return null;
+            foreach (DocItem doc in _orderedDocs)
+            {
+                if (FrameOf(doc) == frame) return doc;
+            }
+            return null;
+        }
+
+        /// <summary>The bar that should own dialogs right now: the active frame's bar, else any live bar, else null.</summary>
+        private IWin32Window DialogOwner
+        {
+            get
+            {
+                TabBarForm bar;
+                if (_activeFrame != IntPtr.Zero && _bars.TryGetValue(_activeFrame, out bar)) return bar;
+                foreach (TabBarForm any in _bars.Values) return any;
+                return null;
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Frame resolution
+        // ------------------------------------------------------------------
+
+        private void ResolveFrames(List<DocItem> docs)
+        {
+            _docFrames.Clear();
+            var used = new HashSet<IntPtr>();
+            foreach (DocItem doc in docs)
+            {
+                IntPtr frame = IntPtr.Zero;
+                try { frame = _adapter.GetDocumentFrameHandle(doc); }
+                catch (Exception) { frame = IntPtr.Zero; }
+
+                // Two documents must never claim the same frame (can
+                // only happen through the caption fallback): the second
+                // one falls back to COM mode instead of fighting over it.
+                if (frame != IntPtr.Zero && used.Contains(frame)) frame = IntPtr.Zero;
+                if (frame != IntPtr.Zero) used.Add(frame);
+                _docFrames[doc.Key] = frame;
+
+                if (frame != IntPtr.Zero && !_loggedFrameMode)
+                {
+                    _loggedFrameMode = true;
+                    RibbonLog.Write("Window mode: frame-level (SW_HIDE on top-level frames), host=" + _adapter.Kind);
+                }
+                if (frame == IntPtr.Zero && !_loggedComMode)
+                {
+                    _loggedComMode = true;
+                    RibbonLog.Write("Window mode: COM inner-window fallback for at least one document, host=" + _adapter.Kind);
+                }
+            }
+
+            DocItem active = docs.FirstOrDefault(d => d.IsActive);
+            _activeFrame = active != null ? FrameOf(active) : IntPtr.Zero;
+        }
+
+        // ------------------------------------------------------------------
+        // Visibility: frame-level primary, COM fallback per document
+        // ------------------------------------------------------------------
+
+        private bool FrameModeApplies
+        {
+            get
+            {
+                return _settings.SingleWindow
+                    && (_adapter.Kind == HostKind.Excel || _adapter.Kind == HostKind.Word);
+            }
+        }
+
+        private void ApplyVisibility(List<DocItem> docs)
+        {
+            bool frameMode = FrameModeApplies;
+            bool anyActive = docs.Any(d => d.IsActive);
+
+            foreach (DocItem doc in docs)
+            {
+                IntPtr frame = FrameOf(doc);
+                bool detached = _settings.IsDetached(doc.Key);
+
+                if (frame != IntPtr.Zero)
+                {
+                    // Frame-managed document: its inner window must
+                    // never stay COM-hidden (mode transition from a
+                    // frameless past, or a pre-v2.3.1 session).
+                    EnsureInnerVisible(doc);
+
+                    if (frameMode)
+                    {
+                        // While NO document reports active (transient
+                        // host states) hide nothing — a wrong hide here
+                        // is exactly the "blank window" failure shape.
+                        bool wantVisible = !anyActive || doc.IsActive || detached;
+                        if (wantVisible) ShowFrame(frame, false);
+                        else HideFrame(frame);
+                    }
+                    else
+                    {
+                        // Single-window off / PowerPoint: we never hide
+                        // frames; restore any frame we hid earlier.
+                        ShowFrame(frame, false);
+                    }
+
+                    // Startup/active recovery: the ACTIVE document's
+                    // frame must be visible even if something outside
+                    // our bookkeeping hid it.
+                    if (doc.IsActive && !FrameNative.IsWindowVisible(frame))
+                    {
+                        FrameNative.ShowWindow(frame, FrameNative.SW_SHOW);
+                        ForceRepaint(frame);
+                    }
+                }
+                else if (frameMode)
+                {
+                    // Frameless document: legacy COM inner-window mode.
+                    SetWindowVisibleCached(doc, detached || doc.IsActive);
+                }
+                else
+                {
+                    SetWindowVisibleCached(doc, true);
+                }
+            }
+
+            // Forget frames that died while hidden (their document is
+            // gone; in SDI hosts the frame dies with the document).
+            _hiddenFrames.RemoveWhere(h => !FrameNative.IsWindow(h));
+        }
+
+        private void HideFrame(IntPtr frame)
+        {
+            if (frame == IntPtr.Zero || _hiddenFrames.Contains(frame)) return;
+            if (!FrameNative.IsWindow(frame)) return;
+            if (!FrameNative.IsWindowVisible(frame)) return;
+            FrameNative.ShowWindow(frame, FrameNative.SW_HIDE);
+            _hiddenFrames.Add(frame);
+        }
+
+        /// <summary>Re-shows a frame ONLY if we hid it. activate=true is for the switch fast path.</summary>
+        private void ShowFrame(IntPtr frame, bool activate)
+        {
+            if (frame == IntPtr.Zero) return;
+            if (!_hiddenFrames.Remove(frame)) return;
+            if (!FrameNative.IsWindow(frame)) return;
+            FrameNative.ShowWindow(frame, activate ? FrameNative.SW_SHOW : FrameNative.SW_SHOWNA);
+            ForceRepaint(frame);
+        }
+
+        /// <summary>Restores EVERY frame we hid (shutdown / disconnect / bar hidden). Never leaves one behind.</summary>
+        public void UnhideAllFrames()
+        {
+            foreach (IntPtr frame in new List<IntPtr>(_hiddenFrames))
+            {
+                try
+                {
+                    if (FrameNative.IsWindow(frame))
+                    {
+                        FrameNative.ShowWindow(frame, FrameNative.SW_SHOWNA);
+                    }
+                }
+                catch (Exception) { /* Host may already be gone. */ }
+            }
+            _hiddenFrames.Clear();
+        }
+
+        /// <summary>
+        /// One-time startup recovery (called from Connect's
+        /// OnStartupComplete): if a previous add-in session died while
+        /// frames were SW_HIDden, those frames belong to documents
+        /// whose inner windows are COM-visible (we never hide inner
+        /// windows in frame mode) — show them again; ApplyVisibility
+        /// then re-hides the inactive ones per the mode rules.
+        /// Workbooks the HOST keeps hidden (e.g. a personal macro
+        /// workbook, COM-visible = false) are deliberately skipped.
+        /// </summary>
+        public void RecoverFrames()
+        {
+            try
+            {
+                foreach (DocItem doc in _adapter.GetDocuments())
+                {
+                    IntPtr frame = IntPtr.Zero;
+                    try { frame = _adapter.GetDocumentFrameHandle(doc); }
+                    catch (Exception) { frame = IntPtr.Zero; }
+                    if (frame == IntPtr.Zero) continue;
+                    if (FrameNative.IsWindowVisible(frame)) continue;
+                    bool innerVisible;
+                    try { innerVisible = _adapter.IsWindowVisible(doc); }
+                    catch (Exception) { innerVisible = true; }
+                    if (!innerVisible) continue;
+                    FrameNative.ShowWindow(frame, FrameNative.SW_SHOWNA);
+                    ForceRepaint(frame);
+                }
+            }
+            catch (Exception) { /* Recovery is strictly best-effort. */ }
+        }
+
+        // ---------------- Legacy COM fallback ----------------
+
+        private void SetWindowVisibleCached(DocItem doc, bool visible)
+        {
+            bool last;
+            if (_comVisState.TryGetValue(doc.Key, out last) && last == visible) return;
+            _adapter.SetWindowVisible(doc, visible);
+            _comVisState[doc.Key] = visible;
+            if (visible) _comHiddenDocs.Remove(doc.Key);
+            else _comHiddenDocs.Add(doc.Key);
+        }
+
+        private void EnsureInnerVisible(DocItem doc)
+        {
+            if (doc == null || !_comHiddenDocs.Contains(doc.Key)) return;
+            _adapter.SetWindowVisible(doc, true);
+            _comVisState[doc.Key] = true;
+            _comHiddenDocs.Remove(doc.Key);
+        }
+
+        // ------------------------------------------------------------------
+        // Bars: one per frame
+        // ------------------------------------------------------------------
+
+        private void ReconcileBars(List<DocItem> docs)
+        {
+            bool suspended = !_settings.Visible
+                || (_settings.HideWhenSingleTab && docs.Count <= 1);
+            if (suspended)
+            {
+                SuspendAllBars();
+                return;
+            }
+
+            var wanted = new HashSet<IntPtr>();
+            foreach (DocItem doc in docs)
+            {
+                // Detached documents keep their own native window with
+                // no bar (v2.2 semantics, unchanged).
+                if (_settings.IsDetached(doc.Key)) continue;
+                IntPtr frame = FrameOf(doc);
+                if (frame != IntPtr.Zero) wanted.Add(frame);
+            }
+
+            var dead = new List<IntPtr>();
+            foreach (IntPtr frame in _bars.Keys)
+            {
+                if (!wanted.Contains(frame) || !FrameNative.IsWindow(frame)) dead.Add(frame);
+            }
+            foreach (IntPtr frame in dead) DisposeBar(frame);
+
+            foreach (IntPtr frame in wanted)
+            {
+                if (_bars.ContainsKey(frame)) continue;
+                var bar = new TabBarForm(this, frame);
+                _bars[frame] = bar;
+                bar.EnsureDocked();
+                if (_visuals.Count > 0) bar.RenderTabs(_visuals);
+            }
+
+            foreach (TabBarForm bar in _bars.Values)
+            {
+                try { bar.MaintainDock(); }
+                catch (Exception) { /* Next pulse retries. */ }
+            }
+        }
+
+        private void DisposeBar(IntPtr frame)
+        {
+            TabBarForm bar;
+            if (!_bars.TryGetValue(frame, out bar)) return;
+            _bars.Remove(frame);
+            try { bar.DisposeBar(); }
+            catch (Exception) { /* Frame may already be gone. */ }
+        }
+
+        private void SuspendAllBars()
+        {
+            foreach (IntPtr frame in new List<IntPtr>(_bars.Keys)) DisposeBar(frame);
+        }
+
+        /// <summary>Full teardown for Connect's disconnect path: restore all frames, dispose all bars.</summary>
+        public void Shutdown()
+        {
+            UnhideAllFrames();
+            SuspendAllBars();
+        }
+
+        // ------------------------------------------------------------------
+        // Rendering: ordering, signature, visuals — pushed to every bar
+        // ------------------------------------------------------------------
+
+        private void RenderIfChanged(List<DocItem> docs, bool force)
+        {
+            // Reconcile the manual (drag) order with the live list.
+            var keys = new HashSet<string>(docs.Select(d => d.Key), StringComparer.OrdinalIgnoreCase);
+            _displayOrder.RemoveAll(k => !keys.Contains(k));
+            foreach (DocItem d in docs)
+            {
+                if (!_displayOrder.Contains(d.Key, StringComparer.OrdinalIgnoreCase)) _displayOrder.Add(d.Key);
+            }
+
+            List<DocItem> ordered = docs
+                .OrderBy(d => _displayOrder.FindIndex(k => string.Equals(k, d.Key, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+
+            if (_settings.GroupingEnabled)
+            {
+                ordered = ordered
+                    .OrderBy(d => string.IsNullOrEmpty(_settings.GetGroup(d.Key)) ? 1 : 0)
+                    .ThenBy(d => _settings.GetGroup(d.Key), StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+
+            // Pinned documents float to the very start of the bar.
+            ordered = ordered
+                .OrderByDescending(d => _settings.IsPinned(d.Key) ? 1 : 0)
+                .ToList();
+            _orderedDocs = ordered;
+
+            var parts = new List<string>();
+            foreach (DocItem d in ordered)
+            {
+                parts.Add(d.Key + "|" + (d.IsActive ? "1" : "0") + "|" + (d.IsModified ? "M" : "")
+                    + "|" + _settings.GetGroup(d.Key)
+                    + "|" + (_settings.IsLocked(d.Key) ? "L" : "")
+                    + "|" + _settings.GetTabColor(d.Key)
+                    + "|" + (_settings.IsDetached(d.Key) ? "D" : "")
+                    + "|" + (_settings.IsPinned(d.Key) ? "P" : ""));
+            }
+            string signature = string.Join(";", parts.ToArray());
+            if (!force && string.Equals(signature, _signature, StringComparison.Ordinal)) return;
+            _signature = signature;
+
+            TrackDocumentSetChanges(ordered);
+
+            var visuals = new List<TabVisual>();
+            string previousGroup = null;
+            foreach (DocItem doc in ordered)
+            {
+                string group = _settings.GroupingEnabled ? _settings.GetGroup(doc.Key) : string.Empty;
+                visuals.Add(new TabVisual
+                {
+                    Doc = doc,
+                    Accent = TabStripControl.AccentFor(doc.Title),
+                    Group = group,
+                    GroupLabel = !string.IsNullOrEmpty(group) && group != previousGroup ? group : null,
+                    Locked = _settings.IsLocked(doc.Key),
+                    ColorOverrideArgb = _settings.GetTabColor(doc.Key),
+                    Pinned = _settings.IsPinned(doc.Key)
+                });
+                previousGroup = group;
+            }
+            _visuals = visuals;
+
+            foreach (TabBarForm bar in _bars.Values)
+            {
+                try { bar.RenderTabs(_visuals); }
+                catch (Exception) { /* A dying bar must not break the rest. */ }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Recently-closed stack + session-restore bookkeeping
+        // ------------------------------------------------------------------
+
+        private void TrackDocumentSetChanges(List<DocItem> ordered)
+        {
+            var current = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DocItem d in ordered) current.Add(d.Key);
+
+            bool dirty = false;
+            if (_lastDocKeys != null)
+            {
+                foreach (string key in _lastDocKeys)
+                {
+                    if (!current.Contains(key) && IsSavedPath(key))
+                    {
+                        _settings.PushClosed(key);
+                        dirty = true;
+                    }
+                }
+            }
+            _lastDocKeys = current;
+
+            var openPaths = new List<string>();
+            foreach (DocItem d in ordered)
+            {
+                if (IsSavedPath(d.Key) && !openPaths.Contains(d.Key, StringComparer.OrdinalIgnoreCase))
+                {
+                    openPaths.Add(d.Key);
+                }
+            }
+            if (!openPaths.SequenceEqual(_settings.OpenDocPaths, StringComparer.OrdinalIgnoreCase))
+            {
+                _settings.OpenDocPaths = openPaths;
+                dirty = true;
+            }
+            if (dirty) _settings.Save();
+        }
+
+        /// <summary>Reopens the most recently closed document (Ctrl+Shift+T).</summary>
+        public bool ReopenLastClosed()
+        {
+            while (_settings.ClosedDocs.Count > 0)
+            {
+                string path = _settings.PopClosed();
+                _settings.Save();
+                if (path != null && System.IO.File.Exists(path))
+                {
+                    _adapter.OpenFiles(new[] { path });
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Reopens one specific path from the Recently Closed menu.</summary>
+        public void ReopenClosedPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            _settings.ClosedDocs.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+            _settings.Save();
+            if (System.IO.File.Exists(path)) _adapter.OpenFiles(new[] { path });
+        }
+
+        internal static bool IsSavedPath(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return false;
+            try { return System.IO.Path.IsPathRooted(key) && System.IO.File.Exists(key); }
+            catch (Exception) { return false; }
+        }
+
+        // ------------------------------------------------------------------
+        // THE SWITCH (v2.3.1 instant path)
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Tab switch: SW_SHOW the target frame, COM-activate the
+        /// document, SW_HIDE the previous frame, force-repaint the
+        /// target — then one reconcile pass settles bookkeeping. No
+        /// docking work, no redraw freezing: every frame already has
+        /// its own embedded bar, and the strip's slide animation runs
+        /// afterwards inside the now-visible bar when the refresh
+        /// pushes the new active tab to it.
+        /// </summary>
+        public void ActivateDocument(DocItem doc)
+        {
+            if (doc == null) return;
+
+            IntPtr target = IntPtr.Zero;
+            try { target = _adapter.GetDocumentFrameHandle(doc); }
+            catch (Exception) { target = IntPtr.Zero; }
+            IntPtr previous = _activeFrame;
+
+            if (target != IntPtr.Zero)
+            {
+                ShowFrame(target, true);
+                _adapter.Activate(doc);
+
+                if (previous != IntPtr.Zero && previous != target && FrameModeApplies)
+                {
+                    DocItem previousDoc = DocForFrame(previous);
+                    if (previousDoc != null && !_settings.IsDetached(previousDoc.Key))
+                    {
+                        HideFrame(previous);
+                    }
+                }
+                ForceRepaint(target);
+            }
+            else
+            {
+                // Frameless document: legacy inner-window show + activate.
+                SetWindowVisibleCached(doc, true);
+                _adapter.Activate(doc);
+            }
+
+            UpdateDocuments(false);
+        }
+
+        /// <summary>Cycles activation to the next (or previous) document. Used by Ctrl+Tab handling in Connect.</summary>
+        public void Cycle(bool forward)
+        {
+            List<DocItem> docs = _orderedDocs.Count > 0 ? _orderedDocs : _adapter.GetDocuments();
+            if (docs.Count == 0) return;
+
+            int activeIndex = -1;
+            for (int i = 0; i < docs.Count; i++)
+            {
+                if (docs[i].IsActive) { activeIndex = i; break; }
+            }
+            if (activeIndex < 0) activeIndex = 0;
+
+            int next = forward
+                ? (activeIndex + 1) % docs.Count
+                : (activeIndex - 1 + docs.Count) % docs.Count;
+            if (next != activeIndex) ActivateDocument(docs[next]);
+        }
+
+        /// <summary>Alt+1..Alt+9 handler target (called from Connect's keyboard hook).</summary>
+        public void SelectTabByIndex(int zeroBasedIndex)
+        {
+            if (zeroBasedIndex < 0 || zeroBasedIndex >= _orderedDocs.Count) return;
+            ActivateDocument(_orderedDocs[zeroBasedIndex]);
+        }
+
+        /// <summary>Ctrl+Q handler target (called from Connect's keyboard hook).</summary>
+        public void ToggleBarFromShortcut()
+        {
+            SetBarVisible(!_settings.Visible);
+        }
+
+        /// <summary>Show/Hide from the ribbon toggle. Hiding disposes every bar (frames keep their content untouched).</summary>
+        public void SetBarVisible(bool visible)
+        {
+            _settings.Visible = visible;
+            _settings.Save();
+            if (!visible) SuspendAllBars();
+            // When shown again, the next Connect pulse re-creates the bars.
+        }
+
+        /// <summary>Called after settings change (ribbon / settings dialog): re-applies the look to every bar and forces a refresh.</summary>
+        public void ApplySettings()
+        {
+            foreach (TabBarForm bar in _bars.Values)
+            {
+                try
+                {
+                    bar.ApplyStripSettings();
+                    bar.Redock();
+                }
+                catch (Exception) { /* Next pulse retries. */ }
+            }
+            UpdateDocuments(true);
+        }
+
+        public void ShowSettingsDialog(IWin32Window owner)
+        {
+            using (var dialog = new SettingsForm(_settings))
+            {
+                if (dialog.ShowDialog(owner) == DialogResult.OK)
+                {
+                    ApplySettings();
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Close paths
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Close click on a tab. When the ACTIVE tab is closed while
+        /// other tabs exist, the reference product asks first — see
+        /// ShowCloseReminder. Other closes go straight through.
+        /// </summary>
+        public void OnCloseRequested(DocItem doc)
+        {
+            if (doc == null) return;
+            // Lock: a locked tab cannot be closed by any path we control.
+            if (_settings.IsLocked(doc.Key)) return;
+
+            if (_settings.WarnOnCloseMultiple && _settings.SingleWindow
+                && doc.IsActive && _orderedDocs.Count > 1
+                && (_adapter.Kind == HostKind.Excel || _adapter.Kind == HostKind.Word))
+            {
+                CloseReminderResult result = ShowCloseReminder();
+                if (result == CloseReminderResult.CloseAll) { CloseAll(); return; }
+                if (result == CloseReminderResult.Cancel) return;
+                // CloseActive falls through to the plain close below.
+            }
+            _adapter.Close(doc);
+        }
+
+        /// <summary>Closes every document in the list except locked and pinned ones.</summary>
+        public void CloseList(IEnumerable<DocItem> docs)
+        {
+            foreach (DocItem doc in docs)
+            {
+                if (_settings.IsLocked(doc.Key)) continue;
+                // Pinned tabs survive bulk closes; a DIRECT close of the
+                // pinned tab itself still works (pin is position, not
+                // protection).
+                if (_settings.IsPinned(doc.Key)) continue;
+                _adapter.Close(doc);
+            }
+        }
+
+        private CloseReminderResult ShowCloseReminder()
+        {
+            using (var dialog = new CloseReminderForm())
+            {
+                dialog.ShowDialog(DialogOwner);
+                if (dialog.DontWarnAgain)
+                {
+                    _settings.WarnOnCloseMultiple = false;
+                    _settings.Save();
+                }
+                return dialog.Result;
+            }
+        }
+
+        /// <summary>Close All with the reminder first (bar menus and ribbon).</summary>
+        public void CloseAllWithReminder()
+        {
+            if (_settings.WarnOnCloseMultiple && _orderedDocs.Count > 1)
+            {
+                CloseReminderResult result = ShowCloseReminder();
+                if (result == CloseReminderResult.Cancel) return;
+                if (result == CloseReminderResult.CloseActive)
+                {
+                    DocItem active = _orderedDocs.FirstOrDefault(d => d.IsActive);
+                    if (active != null) OnCloseRequested(active);
+                    return;
+                }
+            }
+            CloseAll();
+        }
+
+        public void CloseOthers(DocItem keep)
+        {
+            CloseList(_adapter.GetDocuments()
+                .Where(d => !string.Equals(d.Key, keep.Key, StringComparison.OrdinalIgnoreCase)));
+            _adapter.Activate(keep);
+        }
+
+        public void CloseLeft(DocItem doc)
+        {
+            int index = _orderedDocs.FindIndex(d => string.Equals(d.Key, doc.Key, StringComparison.OrdinalIgnoreCase));
+            if (index <= 0) return;
+            CloseList(_orderedDocs.Take(index).ToList());
+        }
+
+        public void CloseRight(DocItem doc)
+        {
+            int index = _orderedDocs.FindIndex(d => string.Equals(d.Key, doc.Key, StringComparison.OrdinalIgnoreCase));
+            if (index < 0) return;
+            CloseList(_orderedDocs.Skip(index + 1).ToList());
+        }
+
+        public void CloseUnlocked()
+        {
+            CloseList(_adapter.GetDocuments());
+        }
+
+        public void CloseAll()
+        {
+            CloseList(_adapter.GetDocuments());
+        }
+
+        public void OnTabReordered(int from, int to)
+        {
+            if (from < 0 || to < 0 || from >= _orderedDocs.Count || to >= _orderedDocs.Count) return;
+            string fromKey = _orderedDocs[from].Key;
+            string toKey = _orderedDocs[to].Key;
+            int fromOrder = _displayOrder.FindIndex(k => string.Equals(k, fromKey, StringComparison.OrdinalIgnoreCase));
+            int toOrder = _displayOrder.FindIndex(k => string.Equals(k, toKey, StringComparison.OrdinalIgnoreCase));
+            if (fromOrder < 0 || toOrder < 0) return;
+            _displayOrder.RemoveAt(fromOrder);
+            _displayOrder.Insert(toOrder, fromKey);
+            UpdateDocuments(true);
+        }
+
+        // ------------------------------------------------------------------
+        // Document actions that need dialogs (owner = active bar)
+        // ------------------------------------------------------------------
+
+        /// <summary>Open... : the host's own multi-select open dialog where available, else a WinForms dialog.</summary>
+        public void OpenExisting()
+        {
+            List<string> paths = null;
+            try { paths = _adapter.PickFilesWithHostDialog(); } catch (Exception) { paths = null; }
+            if (paths == null)
+            {
+                using (var dialog = new OpenFileDialog())
+                {
+                    dialog.Multiselect = true;
+                    dialog.Title = "Open";
+                    string exts = string.Join(";", _adapter.HostExtensions.Select(e => "*" + e).ToArray());
+                    dialog.Filter = _adapter.HostDisplayName + " files|" + exts + "|All files|*.*";
+                    if (dialog.ShowDialog(DialogOwner) != DialogResult.OK) return;
+                    paths = new List<string>(dialog.FileNames);
+                }
+            }
+            if (paths.Count > 0) _adapter.OpenFiles(paths);
+        }
+
+        public void SaveAsDocument(DocItem doc)
+        {
+            using (var dialog = new SaveFileDialog())
+            {
+                dialog.Title = "Save As";
+                string exts = string.Join(";", _adapter.HostExtensions.Select(e => "*" + e).ToArray());
+                dialog.Filter = _adapter.HostDisplayName + " files|" + exts + "|All files|*.*";
+                if (IsSavedPath(doc.Key))
+                {
+                    dialog.InitialDirectory = System.IO.Path.GetDirectoryName(doc.Key);
+                    dialog.FileName = System.IO.Path.GetFileName(doc.Key);
+                }
+                else
+                {
+                    dialog.FileName = doc.Title;
+                }
+                if (dialog.ShowDialog(DialogOwner) != DialogResult.OK) return;
+                _adapter.SaveAs(doc, dialog.FileName);
+                UpdateDocuments(true);
+            }
+        }
+
+        public void OpenFolder(DocItem doc)
+        {
+            if (!IsSavedPath(doc.Key)) return;
+            try
+            {
+                System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + doc.Key + "\"");
+            }
+            catch (Exception) { /* Explorer unavailable: nothing sensible to fall back to. */ }
+        }
+
+        /// <summary>
+        /// Rename: only for a saved, unmodified document — close it,
+        /// rename the file on disk, reopen it, and carry the per-path
+        /// records (group / colour / lock / detached / pinned) over.
+        /// </summary>
+        public void RenameDocument(DocItem doc)
+        {
+            if (!IsSavedPath(doc.Key) || doc.IsModified) return;
+            string directory = System.IO.Path.GetDirectoryName(doc.Key);
+            string oldName = System.IO.Path.GetFileNameWithoutExtension(doc.Key);
+            string extension = System.IO.Path.GetExtension(doc.Key);
+
+            string newName = InputDialog.Prompt(DialogOwner, "Rename", "New file name (without extension):", oldName);
+            if (string.IsNullOrEmpty(newName)) return;
+            newName = newName.Trim();
+            foreach (char c in System.IO.Path.GetInvalidFileNameChars())
+            {
+                newName = newName.Replace(c.ToString(), string.Empty);
+            }
+            if (newName.Length == 0 || string.Equals(newName, oldName, StringComparison.OrdinalIgnoreCase)) return;
+
+            string newPath = System.IO.Path.Combine(directory, newName + extension);
+            if (System.IO.File.Exists(newPath))
+            {
+                MessageBox.Show(DialogOwner, "A file with that name already exists.", "Rename",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            string oldPath = doc.Key;
+            try
+            {
+                _adapter.Close(doc);
+                System.IO.File.Move(oldPath, newPath);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(DialogOwner, "Rename failed: " + ex.Message, "Rename",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            _settings.RemapKey(oldPath, newPath);
+            _settings.Save();
+            _adapter.OpenFiles(new[] { newPath });
+            UpdateDocuments(true);
+        }
+
+        /// <summary>
+        /// "Open in New Window": the document keeps its own native
+        /// top-level window — it is marked detached so the frame hider
+        /// never hides it, its frame is shown, and the coordinator
+        /// removes the bar from that frame (detached windows carry no
+        /// bar, as in v2.2).
+        /// </summary>
+        public void DetachDocument(DocItem doc)
+        {
+            if (doc == null || !IsSavedPath(doc.Key)) return;
+            _settings.SetDetached(doc.Key, true);
+            _settings.Save();
+            IntPtr frame = FrameOf(doc);
+            if (frame != IntPtr.Zero) ShowFrame(frame, true);
+            EnsureInnerVisible(doc);
+            _adapter.Activate(doc);
+            UpdateDocuments(true);
+        }
+
+        public void NewInNewWindow()
+        {
+            _adapter.CreateNew();
+            // The new document becomes active; mark it detached on the
+            // next refresh cycle once its key is known.
+            var timer = new Timer { Interval = 400 };
+            timer.Tick += delegate
+            {
+                timer.Stop();
+                timer.Dispose();
+                DocItem active = _adapter.GetDocuments().FirstOrDefault(d => d.IsActive);
+                if (active != null)
+                {
+                    _settings.SetDetached(active.Key, true);
+                    _settings.Save();
+                    UpdateDocuments(true);
+                }
+            };
+            timer.Start();
+        }
+
+        // ------------------------------------------------------------------
+        // Favorites (two scopes: this host's and the shared "Office")
+        // ------------------------------------------------------------------
+
+        /// <summary>The favorites store, loaded lazily and shared by the ribbon, the bars and the manager dialog.</summary>
+        public FavoritesFile Favorites
+        {
+            get
+            {
+                if (_favorites == null) _favorites = FavoritesStore.Load();
+                return _favorites;
+            }
+        }
+
+        private void SaveFavorites()
+        {
+            FavoritesStore.Save(Favorites);
+            if (FavoritesChanged != null) FavoritesChanged();
+        }
+
+        /// <summary>Persists favorites after an external mutation (manager dialog).</summary>
+        public void FavPersist()
+        {
+            SaveFavorites();
+        }
+
+        /// <summary>Opens the Favorites manager dialog (ribbon "Manage Favorites…").</summary>
+        public void ShowFavoritesManager(IWin32Window owner)
+        {
+            using (var dialog = new FavoritesManagerForm(this))
+            {
+                dialog.ShowDialog(owner);
+            }
+        }
+
+        /// <summary>Creates a new (empty) favorites group in a scope, prompting for the name.</summary>
+        public void FavNewGroup(string scope)
+        {
+            string name = InputDialog.Prompt(DialogOwner, "New Group", "Group name:",
+                FavoritesStore.NextDefaultGroupName(Favorites, scope));
+            if (string.IsNullOrEmpty(name)) return;
+            FavoritesStore.GetOrCreateGroup(Favorites, scope, name.Trim());
+            SaveFavorites();
+        }
+
+        /// <summary>Deletes a favorites group from a scope.</summary>
+        public void FavDeleteGroup(string scope, string groupName)
+        {
+            List<FavGroupData> groups = FavoritesStore.GetGroups(Favorites, scope);
+            FavGroupData group = FavoritesStore.FindGroup(Favorites, scope, groupName);
+            if (group != null) groups.Remove(group);
+            SaveFavorites();
+        }
+
+        private static List<string> SavedDocPaths(IEnumerable<DocItem> docs)
+        {
+            var paths = new List<string>();
+            foreach (DocItem d in docs)
+            {
+                if (IsSavedPath(d.Key) && !paths.Contains(d.Key, StringComparer.OrdinalIgnoreCase)) paths.Add(d.Key);
+            }
+            return paths;
+        }
+
+        private FavGroupData PickTargetGroup(string scope, string scopeLabel)
+        {
+            List<FavGroupData> groups = FavoritesStore.GetGroups(Favorites, scope);
+            if (groups.Count == 0)
+            {
+                return FavoritesStore.GetOrCreateGroup(Favorites, scope, FavoritesStore.NextDefaultGroupName(Favorites, scope));
+            }
+            if (groups.Count == 1) return groups[0];
+            var names = groups.Select(g => g.Name).ToList();
+            string picked = GroupPickerForm.Pick(DialogOwner, "Add to " + scopeLabel + " Favorites", names);
+            if (picked == null) return null;
+            return FavoritesStore.FindGroup(Favorites, scope, picked);
+        }
+
+        /// <summary>Ribbon "Add to Favorites": add the active document to a group in the scope.</summary>
+        public void FavAddActive(string scope, string scopeLabel)
+        {
+            DocItem active = _orderedDocs.FirstOrDefault(d => d.IsActive);
+            if (active == null || !IsSavedPath(active.Key))
+            {
+                MessageBox.Show(DialogOwner, "The active document has not been saved yet.", "Favorites",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            FavGroupData group = PickTargetGroup(scope, scopeLabel);
+            if (group == null) return;
+            FavoritesStore.AddFile(group, active.Key);
+            SaveFavorites();
+        }
+
+        /// <summary>Ribbon "Add to Favorites": add every open (saved) document to a group in the scope.</summary>
+        public void FavAddAll(string scope, string scopeLabel)
+        {
+            List<string> paths = SavedDocPaths(_adapter.GetDocuments());
+            if (paths.Count == 0)
+            {
+                MessageBox.Show(DialogOwner, "No saved documents are open.", "Favorites",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            FavGroupData group = PickTargetGroup(scope, scopeLabel);
+            if (group == null) return;
+            foreach (string path in paths) FavoritesStore.AddFile(group, path);
+            SaveFavorites();
+        }
+
+        /// <summary>One group action from the Favorites manager dialog.</summary>
+        public void FavGroupAction(string scope, string groupName, string action)
+        {
+            FavGroupData group = FavoritesStore.FindGroup(Favorites, scope, groupName);
+            if (group == null && action != "add" && action != "addAll" && action != "addFiles")
+            {
+                return;
+            }
+
+            switch (action)
+            {
+                case "add":
+                    {
+                        DocItem active = _orderedDocs.FirstOrDefault(d => d.IsActive);
+                        if (active == null || !IsSavedPath(active.Key))
+                        {
+                            MessageBox.Show(DialogOwner, "The active document has not been saved yet.", "Favorites",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            return;
+                        }
+                        if (group == null) group = FavoritesStore.GetOrCreateGroup(Favorites, scope, groupName);
+                        FavoritesStore.AddFile(group, active.Key);
+                        SaveFavorites();
+                        break;
+                    }
+                case "addAll":
+                    {
+                        if (group == null) group = FavoritesStore.GetOrCreateGroup(Favorites, scope, groupName);
+                        foreach (string path in SavedDocPaths(_adapter.GetDocuments())) FavoritesStore.AddFile(group, path);
+                        SaveFavorites();
+                        break;
+                    }
+                case "addFiles":
+                    {
+                        using (var dialog = new OpenFileDialog())
+                        {
+                            dialog.Multiselect = true;
+                            dialog.Title = "Add Files to this Group";
+                            string exts = string.Join(";", _adapter.HostExtensions.Select(e => "*" + e).ToArray());
+                            dialog.Filter = _adapter.HostDisplayName + " files|" + exts + "|All files|*.*";
+                            if (dialog.ShowDialog(DialogOwner) != DialogResult.OK) return;
+                            if (group == null) group = FavoritesStore.GetOrCreateGroup(Favorites, scope, groupName);
+                            foreach (string path in dialog.FileNames) FavoritesStore.AddFile(group, path);
+                            SaveFavorites();
+                        }
+                        break;
+                    }
+                case "open":
+                    {
+                        // Office-scope groups may hold other hosts' files:
+                        // open only files this host can open.
+                        var mine = group.Files
+                            .Where(p => _adapter.HostExtensions.Contains(
+                                System.IO.Path.GetExtension(p) ?? string.Empty, StringComparer.OrdinalIgnoreCase))
+                            .ToList();
+                        if (mine.Count > 0) _adapter.OpenFiles(mine);
+                        break;
+                    }
+                case "close":
+                    {
+                        var targets = _adapter.GetDocuments()
+                            .Where(d => group.Files.Contains(d.Key, StringComparer.OrdinalIgnoreCase))
+                            .ToList();
+                        CloseList(targets);
+                        break;
+                    }
+                case "save":
+                    {
+                        foreach (DocItem d in _adapter.GetDocuments())
+                        {
+                            if (group.Files.Contains(d.Key, StringComparer.OrdinalIgnoreCase)) _adapter.Save(d);
+                        }
+                        break;
+                    }
+                case "organize":
+                    {
+                        using (var dialog = new OrganizeGroupForm(group))
+                        {
+                            dialog.ShowDialog(DialogOwner);
+                            if (dialog.Deleted)
+                            {
+                                FavoritesStore.GetGroups(Favorites, scope).Remove(group);
+                                SaveFavorites();
+                            }
+                            else if (dialog.Changed)
+                            {
+                                SaveFavorites();
+                            }
+                        }
+                        break;
+                    }
+            }
+        }
+
+        /// <summary>Backup menu: export one scope to a JSON file chosen by the user.</summary>
+        public void FavExport(string scope, string scopeLabel)
+        {
+            using (var dialog = new SaveFileDialog())
+            {
+                dialog.Title = "Export " + scopeLabel + " Favorites";
+                dialog.Filter = "Favorites JSON|*.json|All files|*.*";
+                dialog.FileName = scopeLabel.Replace(" ", string.Empty) + "Favorites.json";
+                if (dialog.ShowDialog(DialogOwner) != DialogResult.OK) return;
+                FavoritesStore.ExportScope(Favorites, scope, dialog.FileName);
+            }
+        }
+
+        /// <summary>Backup menu: import a favorites JSON file, merging into the current store.</summary>
+        public void FavImport()
+        {
+            using (var dialog = new OpenFileDialog())
+            {
+                dialog.Title = "Import Favorites";
+                dialog.Filter = "Favorites JSON|*.json|All files|*.*";
+                if (dialog.ShowDialog(DialogOwner) != DialogResult.OK) return;
+                int added = FavoritesStore.ImportMerge(Favorites, dialog.FileName);
+                SaveFavorites();
+                MessageBox.Show(DialogOwner, "Imported " + added + " group(s).", "Favorites",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Repaint guarantee + frame Win32
+        // ------------------------------------------------------------------
+
+        private const int RDW_INVALIDATE = 0x0001;
+        private const int RDW_ERASE = 0x0004;
+        private const int RDW_FRAME = 0x0400;
+        private const int RDW_ALLCHILDREN = 0x0080;
+        private const int RDW_UPDATENOW = 0x0100;
+
+        /// <summary>
+        /// Forces one full repaint of a frame and ALL its children —
+        /// the grey-screen killer: called after a bar first embeds,
+        /// after every frame show and after every switch.
+        /// </summary>
+        internal static void ForceRepaint(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                FrameNative.RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            }
+            catch (Exception) { /* Best effort. */ }
+        }
+    }
+
+    /// <summary>Minimal user32 surface for frame-level window management (v2.3.1).</summary>
+    internal static class FrameNative
+    {
+        public const int SW_HIDE = 0;
+        public const int SW_SHOW = 5;    // show + activate
+        public const int SW_SHOWNA = 8;  // show without activating
+
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, int flags);
+    }
+}

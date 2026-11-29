@@ -7,7 +7,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace OfficeTabsAddin
 {
@@ -209,6 +211,11 @@ namespace OfficeTabsAddin
         /// mode). Excel: Workbook.Windows(1).Visible; Word:
         /// Document.Windows(1).Visible. PowerPoint has no equivalent —
         /// this is a deliberate no-op there (activation only).
+        /// v2.3.1: this is now the FALLBACK path, used only for a
+        /// document whose top-level frame handle cannot be resolved;
+        /// the primary mechanism is frame-level ShowWindow (see
+        /// TabBarCoordinator), because a COM-hidden inner window can be
+        /// brought forward permanently unpainted.
         /// </summary>
         public void SetWindowVisible(DocItem item, bool visible)
         {
@@ -469,6 +476,90 @@ namespace OfficeTabsAddin
                 return TryHandleFromWindow(TryFirstWindow((dynamic)item.ComObject));
             }
             catch (Exception) { return IntPtr.Zero; }
+        }
+
+        /// <summary>
+        /// v2.3.1: handle of one specific document's TOP-LEVEL FRAME
+        /// window — the unit the frame-level single-window mode shows
+        /// and hides. Primary source is the document window's own Hwnd
+        /// (in the SDI hosts that IS the top-level frame handle: it is
+        /// the same handle GetActiveDocumentWindowHandle returns and
+        /// the embedded bar parents into). When the COM Hwnd cannot be
+        /// read, falls back to matching this process's top-level
+        /// windows by caption ("&lt;file name&gt; - Excel" etc.).
+        /// Zero when no frame can be resolved — the caller then uses
+        /// the legacy COM inner-window visibility for that document.
+        /// </summary>
+        public IntPtr GetDocumentFrameHandle(DocItem item)
+        {
+            IntPtr handle = GetDocumentWindowHandle(item);
+            if (handle != IntPtr.Zero) return handle;
+            if (item == null) return IntPtr.Zero;
+            return FindTopLevelFrameByTitle(item.Title);
+        }
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowTextLength(IntPtr hWnd);
+
+        /// <summary>
+        /// Caption-match fallback for frame resolution: scans this
+        /// process's top-level windows and returns the one whose
+        /// caption best matches the document title (exact caption,
+        /// then "&lt;title&gt; - …" prefix, then substring). Our own
+        /// bar/dialog windows never carry a document file name as
+        /// their caption, so they cannot be mistaken for a frame.
+        /// </summary>
+        public IntPtr FindTopLevelFrameByTitle(string docTitle)
+        {
+            if (string.IsNullOrEmpty(docTitle)) return IntPtr.Zero;
+            uint pid;
+            try { pid = (uint)Process.GetCurrentProcess().Id; }
+            catch (Exception) { return IntPtr.Zero; }
+
+            IntPtr found = IntPtr.Zero;
+            int bestScore = 0;
+            try
+            {
+                EnumWindows(delegate (IntPtr hwnd, IntPtr lParam)
+                {
+                    try
+                    {
+                        uint windowPid;
+                        GetWindowThreadProcessId(hwnd, out windowPid);
+                        if (windowPid != pid) return true;
+                        int length = GetWindowTextLength(hwnd);
+                        if (length <= 0) return true;
+                        var captionBuilder = new StringBuilder(length + 1);
+                        GetWindowText(hwnd, captionBuilder, captionBuilder.Capacity);
+                        string caption = captionBuilder.ToString();
+
+                        int score = 0;
+                        if (string.Equals(caption, docTitle, StringComparison.OrdinalIgnoreCase)) score = 3;
+                        else if (caption.StartsWith(docTitle + " - ", StringComparison.OrdinalIgnoreCase)) score = 2;
+                        else if (caption.IndexOf(docTitle, StringComparison.OrdinalIgnoreCase) >= 0) score = 1;
+                        if (score > bestScore)
+                        {
+                            bestScore = score;
+                            found = hwnd;
+                        }
+                    }
+                    catch (Exception) { /* Skip a window that misbehaves. */ }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch (Exception) { /* Enumeration failed; no fallback this time. */ }
+            return found;
         }
 
         /// <summary>

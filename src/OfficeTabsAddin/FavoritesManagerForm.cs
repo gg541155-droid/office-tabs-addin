@@ -6,8 +6,10 @@
 // static-only for guaranteed customUI validity, so group management
 // moved here: pick a scope (this application / all of Office), pick a
 // group, then Open / Close / Save / Add Files / Organize it, or create
-// and delete groups. All operations delegate to TabBarForm's existing
-// favorites actions — this dialog holds no favorites logic of its own.
+// and delete groups. All operations delegate to the per-frame bar
+// coordinator's favorites actions (v2.3.1: there is no single
+// TabBarForm anymore — one bar exists per host frame) — this dialog
+// holds no favorites logic of its own.
 
 using System;
 using System.Collections.Generic;
@@ -18,13 +20,13 @@ namespace OfficeTabsAddin
 {
     internal sealed class FavoritesManagerForm : Form
     {
-        private readonly TabBarForm _bar;
+        private readonly TabBarCoordinator _bar;
         private readonly RadioButton _scopeApp;
         private readonly RadioButton _scopeOffice;
         private readonly ListBox _groups;
         private readonly ListBox _files;
 
-        public FavoritesManagerForm(TabBarForm bar)
+        public FavoritesManagerForm(TabBarCoordinator bar)
         {
             if (bar == null) throw new ArgumentNullException("bar");
             _bar = bar;

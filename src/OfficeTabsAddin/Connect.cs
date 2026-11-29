@@ -19,6 +19,13 @@
 //     timer; if event subscription fails entirely it falls back to the
 //     old 150 ms polling automatically.
 //   * The ribbon customUI is intentionally STATIC-only (see RibbonXml).
+//
+// v2.3.1 notes:
+//   * TabBarCoordinator replaces the single migrating bar: ONE bar per
+//     host top-level frame, embedded once, never moved. Single-window
+//     mode hides inactive documents at FRAME level (SW_HIDE), so the
+//     host has exactly one taskbar entry and no window can ever come
+//     forward unpainted. Connect only pulses the coordinator.
 
 using System;
 using System.Collections.Generic;
@@ -51,7 +58,7 @@ namespace OfficeTabsAddin
         private object _application;
         private HostAdapter _adapter;
         private TabSettings _settings;
-        private TabBarForm _tabBar;
+        private TabBarCoordinator _bars;
         private Timer _timer;
         private int _tickCount;
         private IntPtr _lastDockHandle = IntPtr.Zero;
@@ -85,12 +92,10 @@ namespace OfficeTabsAddin
                 return; // Not a host we support; stay inert.
             }
 
-            _tabBar = new TabBarForm(_adapter, _settings);
-            _tabBar.FavoritesChanged += delegate { InvalidateRibbon(); };
-            if (_settings.Visible)
-            {
-                _tabBar.Show();
-            }
+            // v2.3.1: the coordinator creates one bar per host frame on
+            // the first pulse; nothing is shown from here directly.
+            _bars = new TabBarCoordinator(_adapter, _settings);
+            _bars.FavoritesChanged += delegate { InvalidateRibbon(); };
         }
 
         public void OnDisconnection(ext_DisconnectMode removeMode, ref Array custom)
@@ -100,15 +105,14 @@ namespace OfficeTabsAddin
             MarkSessionEndedCleanly();
             StopTimerAndHook();
 
-            // Safety: never leave a document window hidden behind us.
-            try { if (_adapter != null) _adapter.UnhideAll(); } catch (Exception) { /* shutting down anyway */ }
-
-            if (_tabBar != null)
+            // Safety: never leave a document window hidden behind us —
+            // neither a frame we SW_HIDden nor a COM-hidden inner window.
+            if (_bars != null)
             {
-                try { _tabBar.Close(); } catch (Exception) { /* shutting down anyway */ }
-                _tabBar.Dispose();
-                _tabBar = null;
+                try { _bars.Shutdown(); } catch (Exception) { /* shutting down anyway */ }
+                _bars = null;
             }
+            try { if (_adapter != null) _adapter.UnhideAll(); } catch (Exception) { /* shutting down anyway */ }
 
             if (_adapter != null)
             {
@@ -127,7 +131,7 @@ namespace OfficeTabsAddin
         // ------------------------------------------------------------------
         // IRibbonExtensibility (v2): our own "Office Tabs" ribbon tab.
         // The ribbon is only a control surface over the same state the
-        // tab bar uses (_settings / _tabBar / _adapter). If a host does
+        // tab bars use (_settings / _bars / _adapter). If a host does
         // not load the customUI, the tab bar remains fully functional.
         // ------------------------------------------------------------------
 
@@ -241,7 +245,7 @@ namespace OfficeTabsAddin
 
         public void Ribbon_ToggleBar(IRibbonControl control, bool pressed)
         {
-            if (_tabBar != null) _tabBar.SetBarVisible(pressed);
+            if (_bars != null) _bars.SetBarVisible(pressed);
             else if (_settings != null) { _settings.Visible = pressed; _settings.Save(); }
         }
 
@@ -257,7 +261,7 @@ namespace OfficeTabsAddin
 
         public void Ribbon_CloseAll(IRibbonControl control)
         {
-            if (_tabBar != null) { _tabBar.CloseAllWithReminder(); return; }
+            if (_bars != null) { _bars.CloseAllWithReminder(); return; }
             if (_adapter == null) return;
             foreach (DocItem doc in _adapter.GetDocuments()) _adapter.Close(doc);
         }
@@ -267,7 +271,7 @@ namespace OfficeTabsAddin
             if (_settings == null) return;
             _settings.Style = TabStyle.New;
             _settings.Save();
-            if (_tabBar != null) _tabBar.ApplySettings();
+            if (_bars != null) _bars.ApplySettings();
             InvalidateRibbon();
         }
 
@@ -276,7 +280,7 @@ namespace OfficeTabsAddin
             if (_settings == null) return;
             _settings.Style = TabStyle.Classic;
             _settings.Save();
-            if (_tabBar != null) _tabBar.ApplySettings();
+            if (_bars != null) _bars.ApplySettings();
             InvalidateRibbon();
         }
 
@@ -286,13 +290,13 @@ namespace OfficeTabsAddin
             // Toggle pressed = Above Ribbon; unpressed = Below Ribbon (default).
             _settings.Placement = pressed ? BarPlacement.AboveRibbon : BarPlacement.BelowRibbon;
             _settings.Save();
-            if (_tabBar != null) _tabBar.ApplySettings();
+            if (_bars != null) _bars.ApplySettings();
             InvalidateRibbon();
         }
 
         public void Ribbon_Settings(IRibbonControl control)
         {
-            if (_tabBar != null) _tabBar.ShowSettingsDialog();
+            if (_bars != null) _bars.ShowSettingsDialog(null);
             InvalidateRibbon();
         }
 
@@ -301,7 +305,7 @@ namespace OfficeTabsAddin
             if (_settings == null) return;
             _settings.WrapTabText = pressed;
             _settings.Save();
-            if (_tabBar != null) _tabBar.ApplySettings();
+            if (_bars != null) _bars.ApplySettings();
         }
 
         public void Ribbon_Reminder(IRibbonControl control, bool pressed)
@@ -327,7 +331,7 @@ namespace OfficeTabsAddin
                 default: _settings.SelectedTabColorName = "Default"; break;
             }
             _settings.Save();
-            if (_tabBar != null) _tabBar.ApplySettings();
+            if (_bars != null) _bars.ApplySettings();
         }
 
         public void Ribbon_Shape(IRibbonControl control, bool pressed)
@@ -343,7 +347,7 @@ namespace OfficeTabsAddin
                 default: _settings.Shape = TabShape.Edge; break;
             }
             _settings.Save();
-            if (_tabBar != null) _tabBar.ApplySettings();
+            if (_bars != null) _bars.ApplySettings();
             InvalidateRibbon();
         }
 
@@ -363,34 +367,34 @@ namespace OfficeTabsAddin
 
         public void Ribbon_FavAddStatic(IRibbonControl control)
         {
-            if (_tabBar == null) return;
+            if (_bars == null) return;
             switch (control.Id)
             {
-                case "btnFavAddHost": _tabBar.FavAddActive(_tabBar.HostScope, HostLabel()); break;
-                case "btnFavAddHostAll": _tabBar.FavAddAll(_tabBar.HostScope, HostLabel()); break;
-                case "btnFavAddOffice": _tabBar.FavAddActive(FavoritesStore.OfficeScope, "Office"); break;
-                case "btnFavAddOfficeAll": _tabBar.FavAddAll(FavoritesStore.OfficeScope, "Office"); break;
+                case "btnFavAddHost": _bars.FavAddActive(_bars.HostScope, HostLabel()); break;
+                case "btnFavAddHostAll": _bars.FavAddAll(_bars.HostScope, HostLabel()); break;
+                case "btnFavAddOffice": _bars.FavAddActive(FavoritesStore.OfficeScope, "Office"); break;
+                case "btnFavAddOfficeAll": _bars.FavAddAll(FavoritesStore.OfficeScope, "Office"); break;
             }
         }
 
         public void Ribbon_FavManage(IRibbonControl control)
         {
-            if (_tabBar != null) _tabBar.ShowFavoritesManager();
+            if (_bars != null) _bars.ShowFavoritesManager(null);
         }
 
         public void Ribbon_FavExportHost(IRibbonControl control)
         {
-            if (_tabBar != null) _tabBar.FavExport(_tabBar.HostScope, HostLabel());
+            if (_bars != null) _bars.FavExport(_bars.HostScope, HostLabel());
         }
 
         public void Ribbon_FavExportOffice(IRibbonControl control)
         {
-            if (_tabBar != null) _tabBar.FavExport(FavoritesStore.OfficeScope, "Office");
+            if (_bars != null) _bars.FavExport(FavoritesStore.OfficeScope, "Office");
         }
 
         public void Ribbon_FavImport(IRibbonControl control)
         {
-            if (_tabBar != null) _tabBar.FavImport();
+            if (_bars != null) _bars.FavImport();
         }
 
         private void InvalidateRibbon()
@@ -407,6 +411,12 @@ namespace OfficeTabsAddin
             // session crashed while document windows were hidden, unhide
             // everything first so no window stays orphaned.
             try { _adapter.UnhideAll(); } catch (Exception) { /* best effort */ }
+
+            // v2.3.1: same recovery at FRAME level — if a previous
+            // session died while frames were SW_HIDden, show them again
+            // (the coordinator's mode logic re-hides the inactive ones
+            // as designed; nothing stays stranded).
+            try { if (_bars != null) _bars.RecoverFrames(); } catch (Exception) { /* best effort */ }
 
             // v2.3: session restore (opt-in, default OFF) — reopen the
             // files that were open at the last CLEAN shutdown.
@@ -493,7 +503,9 @@ namespace OfficeTabsAddin
             StopTimerAndHook();
 
             // Safety: restore visibility of all document windows before
-            // the host goes away.
+            // the host goes away — frames first (v2.3.1), then the
+            // legacy COM inner windows.
+            try { if (_bars != null) _bars.UnhideAllFrames(); } catch (Exception) { /* shutting down anyway */ }
             try { if (_adapter != null) _adapter.UnhideAll(); } catch (Exception) { /* shutting down anyway */ }
         }
 
@@ -515,28 +527,27 @@ namespace OfficeTabsAddin
 
         private void Pulse()
         {
-            if (_tabBar == null || _adapter == null) return;
+            if (_bars == null || _adapter == null) return;
             try
             {
                 _tickCount++;
 
-                // Dock to the ACTIVE document's own window (SDI hosts
-                // give every workbook/document its own top-level window);
-                // Application.Hwnd is only a fallback.
+                // v2.3.1: the coordinator resolves every document's
+                // frame itself; the active-window handle computed here
+                // only drives the windowChanged cadence hint.
                 IntPtr handle = _adapter.GetActiveDocumentWindowHandle();
                 if (handle == IntPtr.Zero) handle = _adapter.GetHostWindowHandle();
-                _tabBar.DockToHost(handle);
 
                 bool windowChanged = handle != IntPtr.Zero && handle != _lastDockHandle;
                 if (handle != IntPtr.Zero) _lastDockHandle = handle;
 
-                // Event mode + watchdog: refresh every pulse (the
-                // signature check inside RefreshTabs makes an unchanged
-                // refresh nearly free). Polling fallback keeps the v2.2
+                // Event mode + watchdog: reconcile every pulse (the
+                // signature check inside makes an unchanged cycle
+                // nearly free). Polling fallback keeps the v2.2
                 // cadence: every 5th tick, or on window change.
                 if (_eventsActive || _tickCount % 5 == 0 || windowChanged)
                 {
-                    _tabBar.RefreshTabs(false);
+                    _bars.Pulse(handle);
                 }
             }
             catch (Exception)
@@ -644,7 +655,7 @@ namespace OfficeTabsAddin
             try
             {
                 if (nCode >= 0 && (wParam.ToInt32() == WM_KEYDOWN || wParam.ToInt32() == WM_SYSKEYDOWN)
-                    && _tabBar != null && _settings != null && ForegroundIsHostProcess())
+                    && _bars != null && _settings != null && ForegroundIsHostProcess())
                 {
                     int vkCode = Marshal.ReadInt32(lParam);
                     bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -653,7 +664,7 @@ namespace OfficeTabsAddin
                     if (vkCode == VK_TAB && ctrlDown)
                     {
                         bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                        _tabBar.Cycle(!shiftDown);
+                        _bars.Cycle(!shiftDown);
                         return new IntPtr(1); // handled: swallow the keystroke
                     }
 
@@ -661,14 +672,14 @@ namespace OfficeTabsAddin
                     if (vkCode == VK_T && ctrlDown && !altDown
                         && (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)
                     {
-                        _tabBar.ReopenLastClosed();
+                        _bars.ReopenLastClosed();
                         return new IntPtr(1);
                     }
 
                     // v2.2: Ctrl+Q toggles the tab bar.
                     if (vkCode == VK_Q && ctrlDown && !altDown && _settings.CtrlQToggle)
                     {
-                        _tabBar.ToggleBarFromShortcut();
+                        _bars.ToggleBarFromShortcut();
                         InvalidateRibbon();
                         return new IntPtr(1);
                     }
@@ -676,7 +687,7 @@ namespace OfficeTabsAddin
                     // v2.2: Alt+1..Alt+9 selects tab N.
                     if (altDown && !ctrlDown && _settings.AltNSelect && vkCode >= 0x31 && vkCode <= 0x39)
                     {
-                        _tabBar.SelectTabByIndex(vkCode - 0x31);
+                        _bars.SelectTabByIndex(vkCode - 0x31);
                         return new IntPtr(1);
                     }
                 }
