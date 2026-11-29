@@ -37,6 +37,7 @@ namespace OfficeTabsAddin
         private TabBarForm _tabBar;
         private Timer _timer;
         private int _tickCount;
+        private IntPtr _lastDockHandle = IntPtr.Zero;
 
         // Low-level keyboard hook state (for Ctrl+Tab / Ctrl+Shift+Tab).
         private IntPtr _hookHandle;
@@ -120,11 +121,24 @@ namespace OfficeTabsAddin
             try
             {
                 _tickCount++;
-                _tabBar.DockToHost(_adapter.GetHostWindowHandle());
+
+                // v1.1: dock to the ACTIVE document's own window (SDI hosts
+                // give every workbook/document its own top-level window);
+                // Application.Hwnd is only a fallback. Tab clicks call
+                // Activate() on another document, so the very next tick
+                // re-docks to the newly active window via this same path —
+                // RefreshTabs/Cycle go through Activate() too.
+                IntPtr handle = _adapter.GetActiveDocumentWindowHandle();
+                if (handle == IntPtr.Zero) handle = _adapter.GetHostWindowHandle();
+                _tabBar.DockToHost(handle);
+
+                bool windowChanged = handle != IntPtr.Zero && handle != _lastDockHandle;
+                if (handle != IntPtr.Zero) _lastDockHandle = handle;
 
                 // Refresh the document list roughly every 750 ms (5 ticks),
-                // plus the signature check inside RefreshTabs keeps it cheap.
-                if (_tickCount % 5 == 0)
+                // plus immediately when the active window changed, plus the
+                // signature check inside RefreshTabs keeps it cheap.
+                if (_tickCount % 5 == 0 || windowChanged)
                 {
                     _tabBar.RefreshTabs(false);
                 }

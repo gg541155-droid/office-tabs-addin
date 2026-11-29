@@ -79,6 +79,28 @@ namespace OfficeTabsAddin
 
         private ToolTip _toolTip;
 
+        // v1.1: the strip must NEVER steal focus from the host. Clicking a
+        // tab used to activate this form, which disturbed the host window's
+        // focus/z-order and left the bar behind on the previous workbook
+        // window. ShowWithoutActivation + WS_EX_NOACTIVATE fix that: mouse
+        // clicks still reach the buttons, but the form never activates.
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_NOACTIVATE;
+                return cp;
+            }
+        }
+
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
@@ -290,18 +312,74 @@ namespace OfficeTabsAddin
         [DllImport("user32.dll")]
         private static extern bool IsIconic(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
+            int x, int y, int cx, int cy, uint uFlags);
+
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+
+        private IntPtr _lastHostHandle = IntPtr.Zero;
+
+        /// <summary>
+        /// True when the current foreground window belongs to the same
+        /// process as the given host window (e.g. another workbook window
+        /// of the same Excel process became active).
+        /// </summary>
+        private static bool ForegroundBelongsToSameProcess(IntPtr hostHandle)
+        {
+            try
+            {
+                IntPtr foreground = GetForegroundWindow();
+                if (foreground == IntPtr.Zero || hostHandle == IntPtr.Zero) return false;
+                uint foregroundPid, hostPid;
+                GetWindowThreadProcessId(foreground, out foregroundPid);
+                GetWindowThreadProcessId(hostHandle, out hostPid);
+                return foregroundPid != 0 && foregroundPid == hostPid;
+            }
+            catch (Exception) { return false; }
+        }
+
         /// <summary>
         /// Positions the strip along the top (or bottom) edge of the host
         /// window. Called from a polling timer in Connect.cs (150 ms), which
         /// is simple and robust compared to subclassing the host window.
+        /// v1.1: the caller passes the ACTIVE document window's handle, so
+        /// when the user switches workbooks the handle changes — detect
+        /// that, force a re-dock + Show, and re-assert position AND
+        /// z-order (HWND_TOPMOST, without activation) on every tick.
         /// </summary>
         public void DockToHost(IntPtr hostHandle)
         {
             if (hostHandle == IntPtr.Zero) { Hide(); return; }
-            if (!IsWindowVisible(hostHandle) || IsIconic(hostHandle)) { Hide(); return; }
+
+            bool handleChanged = hostHandle != _lastHostHandle;
+
+            if (!IsWindowVisible(hostHandle) || IsIconic(hostHandle))
+            {
+                // Do not hide just because the previously tracked window was
+                // minimized/hidden when another window of the same host
+                // process (another workbook) is now in the foreground —
+                // the next tick will be handed that window's handle.
+                if (ForegroundBelongsToSameProcess(hostHandle)) return;
+                Hide();
+                return;
+            }
 
             RECT rect;
-            if (!GetWindowRect(hostHandle, out rect)) { Hide(); return; }
+            if (!GetWindowRect(hostHandle, out rect))
+            {
+                if (ForegroundBelongsToSameProcess(hostHandle)) return;
+                Hide();
+                return;
+            }
 
             int width = rect.Right - rect.Left;
             if (width <= 0) { Hide(); return; }
@@ -310,12 +388,19 @@ namespace OfficeTabsAddin
                 ? rect.Bottom - BarHeight
                 : rect.Top;
 
-            if (!Visible) Show();
-            if (Left != rect.Left || Top != top || Width != width)
+            if (!Visible) Show(); // ShowWithoutActivation: never steals focus
+
+            // Re-assert bounds and topmost z-order every tick (and always
+            // when the tracked window changed), without activating.
+            if (handleChanged || Left != rect.Left || Top != top || Width != width || Height != BarHeight)
             {
                 SetBounds(rect.Left, top, width, BarHeight);
             }
             TopMost = true; // stay above the host; we only exist while it does
+            SetWindowPos(Handle, HWND_TOPMOST, rect.Left, top, width, BarHeight,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+            _lastHostHandle = hostHandle;
         }
     }
 }

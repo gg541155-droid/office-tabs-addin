@@ -241,10 +241,78 @@ namespace OfficeTabsAddin
             catch (Exception) { /* Host refused (e.g. modal dialog open). */ }
         }
 
+        /// <summary>Extracts a window handle (Hwnd/HWND, 32- or 64-bit) from a window COM object.</summary>
+        private static IntPtr TryHandleFromWindow(dynamic window)
+        {
+            if (window == null) return IntPtr.Zero;
+            try { return new IntPtr(Convert.ToInt64(window.Hwnd)); }
+            catch (Exception) { /* Try the all-caps spelling below. */ }
+            try { return new IntPtr(Convert.ToInt64(window.HWND)); }
+            catch (Exception) { return IntPtr.Zero; }
+        }
+
+        /// <summary>Returns the first window of a document COM object, or null.</summary>
+        private static dynamic TryFirstWindow(dynamic doc)
+        {
+            if (doc == null) return null;
+            try { return doc.Windows.Item(1); }
+            catch (Exception) { /* Some collections index differently; try below. */ }
+            try { return doc.Windows(1); }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>
+        /// Handle of the ACTIVE document's OWN top-level window (v1.1 fix).
+        /// Excel and Word use SDI: every workbook/document has its own
+        /// top-level window, so docking to Application.Hwnd alone leaves the
+        /// tab bar behind on the first window when the user switches to
+        /// another workbook. This returns the active document window's
+        /// handle; GetHostWindowHandle() is only a fallback.
+        /// </summary>
+        public IntPtr GetActiveDocumentWindowHandle()
+        {
+            try
+            {
+                switch (Kind)
+                {
+                    case HostKind.Excel:
+                    {
+                        // Excel: ActiveWorkbook.Windows(1).Hwnd
+                        dynamic window = TryFirstWindow(_app.ActiveWorkbook);
+                        IntPtr handle = TryHandleFromWindow(window);
+                        if (handle != IntPtr.Zero) return handle;
+                        break;
+                    }
+                    case HostKind.Word:
+                    {
+                        // Word: ActiveWindow.Hwnd, then ActiveDocument.Windows(1).
+                        IntPtr handle = TryHandleFromWindow(_app.ActiveWindow);
+                        if (handle != IntPtr.Zero) return handle;
+                        handle = TryHandleFromWindow(TryFirstWindow(_app.ActiveDocument));
+                        if (handle != IntPtr.Zero) return handle;
+                        break;
+                    }
+                    case HostKind.PowerPoint:
+                    {
+                        // PowerPoint: the active presentation's window, then ActiveWindow.
+                        IntPtr handle = TryHandleFromWindow(TryFirstWindow(_app.ActivePresentation));
+                        if (handle != IntPtr.Zero) return handle;
+                        handle = TryHandleFromWindow(_app.ActiveWindow);
+                        if (handle != IntPtr.Zero) return handle;
+                        break;
+                    }
+                }
+            }
+            catch (Exception) { /* No active document right now; caller falls back. */ }
+
+            return IntPtr.Zero;
+        }
+
         /// <summary>
         /// Best-effort handle of the host's main window, used to dock the tab bar.
         /// Excel exposes Application.Hwnd; Word and PowerPoint expose it on the
         /// active window. Returns IntPtr.Zero when it cannot be determined.
+        /// Fallback only — prefer GetActiveDocumentWindowHandle() (v1.1).
         /// </summary>
         public IntPtr GetHostWindowHandle()
         {
@@ -252,19 +320,15 @@ namespace OfficeTabsAddin
             {
                 if (Kind == HostKind.Excel)
                 {
-                    return new IntPtr(Convert.ToInt32(_app.Hwnd));
+                    return new IntPtr(Convert.ToInt64(_app.Hwnd));
                 }
             }
             catch (Exception) { /* Try the active window below. */ }
 
             try
             {
-                dynamic window = _app.ActiveWindow;
-                if (window != null)
-                {
-                    try { return new IntPtr(Convert.ToInt32(window.Hwnd)); }
-                    catch (Exception) { return new IntPtr(Convert.ToInt32(window.HWND)); }
-                }
+                IntPtr handle = TryHandleFromWindow(_app.ActiveWindow);
+                if (handle != IntPtr.Zero) return handle;
             }
             catch (Exception) { /* No active window right now. */ }
 
