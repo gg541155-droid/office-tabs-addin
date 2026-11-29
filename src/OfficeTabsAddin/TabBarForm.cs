@@ -120,6 +120,24 @@ namespace OfficeTabsAddin
         /// <summary>The frame this bar belongs to (fixed for the bar's lifetime).</summary>
         public IntPtr FrameHandle { get { return _frame; } }
 
+        /// <summary>
+        /// v2.3.2 self-heal probe (coordinator): is this bar actually
+        /// window-visible right now? For an embedded bar IsWindowVisible
+        /// walks the parent chain, so a bar inside a hidden frame reads
+        /// as not visible — the coordinator only heals the ACTIVE
+        /// frame's bar, whose frame is visible by definition. A bar
+        /// whose handle was never created reads as not visible, and
+        /// EnsureDocked (the heal action) forces creation.
+        /// </summary>
+        public bool IsBarVisible
+        {
+            get
+            {
+                try { return IsHandleCreated && IsWindowVisible(Handle); }
+                catch (Exception) { return false; }
+            }
+        }
+
         /// <summary>The coordinator's current ordered document list (menus/search read it from here).</summary>
         private List<DocItem> OrderedDocs { get { return _coord.OrderedDocs; } }
 

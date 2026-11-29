@@ -38,9 +38,18 @@
 // recently-closed stack, session bookkeeping) and every document
 // action; TabBarForm is now a per-frame view that delegates to it.
 // FavoritesManagerForm also delegates here (not to a single bar).
+//
+// v2.3.2: embeds and the extra repaints are DEFERRED (see the
+// deferred-action queue below) — docking synchronously inside the
+// open/activate pulse shifted the document child before the host's
+// first paint and nothing repainted it afterwards (the grey screen
+// the user filmed on every fresh open). Bar disposal gained a
+// two-miss grace period and the active frame's bar is self-healed
+// visible on every reconcile ("tabs disappear until I click").
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -81,6 +90,67 @@ namespace OfficeTabsAddin
         private bool _loggedFrameMode;
         private bool _loggedComMode;
 
+        // ------------------------------------------------------------------
+        // v2.3.2 deferred-action queue.
+        //
+        // THE GREY-ON-OPEN ROOT CAUSE (confirmed from source + the
+        // user's film): the old flow embedded a new frame's bar
+        // SYNCHRONOUSLY inside the open/activate pulse — EmbeddedDock
+        // shifted the document child before Excel had done its own
+        // first layout/paint, and the single ForceRepaint fired at
+        // that same too-early instant. Afterwards NO code path ever
+        // repainted the frame on a plain open (watchdog pulses only
+        // did cheap dock maintenance; the visibility pass repaints
+        // only frames it re-shows). Only the switch path repainted —
+        // which is exactly why the user's data appeared the moment he
+        // clicked our tab.
+        //
+        // Fix: embeds and the extra repaints are queued here and run
+        // on a 50 ms WinForms timer, AFTER the host has painted:
+        //   embed ~300 ms after a frame is first seen (retried until
+        //     the frame actually has a document-area child),
+        //   a second repaint +200 ms after each embed,
+        //   a first-activation repaint +250 ms per frame,
+        //   a new-document repaint +250 ms per new document key.
+        // ------------------------------------------------------------------
+
+        private sealed class DeferredAction
+        {
+            public long DueMs;
+            public Action Run;
+        }
+
+        private readonly List<DeferredAction> _deferred = new List<DeferredAction>();
+        private readonly Timer _deferTimer;
+        private static readonly Stopwatch DeferClock = Stopwatch.StartNew();
+
+        /// <summary>Per-frame embed lifecycle for the deferred embed.</summary>
+        private sealed class FrameEmbedState
+        {
+            public long FirstSeenMs;
+            public int Attempts;
+            public bool EmbedPending;   // a deferred embed is queued / retrying
+        }
+
+        private readonly Dictionary<IntPtr, FrameEmbedState> _embedStates =
+            new Dictionary<IntPtr, FrameEmbedState>();
+
+        // Frames already logged as "first seen" (timing log).
+        private readonly HashSet<IntPtr> _seenFrames = new HashSet<IntPtr>();
+
+        // Frames that already got their first-activation repaint.
+        private readonly HashSet<IntPtr> _activationRepainted = new HashSet<IntPtr>();
+
+        // Consecutive reconciles in which a live bar's frame was NOT
+        // wanted. A bar is disposed only after 2 consecutive misses
+        // (or immediately when its frame window is dead): a transient
+        // enumeration gap during host window transitions must not tear
+        // a bar down — that flicker-disposal is a prime suspect for
+        // the user's "tabs disappear until I click" report.
+        private readonly Dictionary<IntPtr, int> _barMissCounts = new Dictionary<IntPtr, int>();
+
+        private bool _barsSuspended;
+
         /// <summary>Raised after any favorites change so Connect can refresh the ribbon menus.</summary>
         public event Action FavoritesChanged;
 
@@ -89,6 +159,62 @@ namespace OfficeTabsAddin
             if (adapter == null) throw new ArgumentNullException("adapter");
             _adapter = adapter;
             _settings = settings ?? new TabSettings();
+
+            _deferTimer = new Timer();
+            _deferTimer.Interval = 50;
+            _deferTimer.Tick += OnDeferTick;
+        }
+
+        // ---------------- Deferred queue plumbing ----------------
+
+        private void Defer(int delayMs, Action run)
+        {
+            _deferred.Add(new DeferredAction
+            {
+                DueMs = DeferClock.ElapsedMilliseconds + delayMs,
+                Run = run
+            });
+            if (!_deferTimer.Enabled) _deferTimer.Start();
+        }
+
+        private void OnDeferTick(object sender, EventArgs e)
+        {
+            if (_deferred.Count == 0)
+            {
+                _deferTimer.Stop();
+                return;
+            }
+            long now = DeferClock.ElapsedMilliseconds;
+            var due = new List<DeferredAction>();
+            for (int i = _deferred.Count - 1; i >= 0; i--)
+            {
+                if (_deferred[i].DueMs <= now)
+                {
+                    due.Add(_deferred[i]);
+                    _deferred.RemoveAt(i);
+                }
+            }
+            due.Reverse();
+            foreach (DeferredAction action in due)
+            {
+                try { action.Run(); }
+                catch (Exception) { /* A deferred step must never break the host. */ }
+            }
+            if (_deferred.Count == 0) _deferTimer.Stop();
+        }
+
+        /// <summary>Queues a one-shot full repaint of a frame (dead frames are skipped at run time).</summary>
+        private void DeferRepaint(IntPtr frame, int delayMs, string why)
+        {
+            if (frame == IntPtr.Zero) return;
+            IntPtr captured = frame;
+            string reason = why;
+            Defer(delayMs, delegate
+            {
+                if (!FrameNative.IsWindow(captured)) return;
+                ForceRepaint(captured);
+                RibbonLog.WriteTimed("Repaint (" + reason + "), frame 0x" + captured.ToString("X"));
+            });
         }
 
         public HostAdapter Adapter { get { return _adapter; } }
@@ -191,6 +317,27 @@ namespace OfficeTabsAddin
 
             DocItem active = docs.FirstOrDefault(d => d.IsActive);
             _activeFrame = active != null ? FrameOf(active) : IntPtr.Zero;
+
+            // v2.3.2 timing log: the first time each frame is seen.
+            foreach (DocItem doc in docs)
+            {
+                IntPtr frame = FrameOf(doc);
+                if (frame != IntPtr.Zero && _seenFrames.Add(frame))
+                {
+                    RibbonLog.WriteTimed("First frame seen: 0x" + frame.ToString("X") + " (" + doc.Title + ")");
+                }
+            }
+            _seenFrames.RemoveWhere(h => !FrameNative.IsWindow(h));
+
+            // v2.3.2 first-activation repaint: the first time a frame
+            // becomes the active frame, queue ONE full repaint ~250 ms
+            // later — plain open + clicking the Excel window itself
+            // must paint the data, not just clicking our tab.
+            if (_activeFrame != IntPtr.Zero && _activationRepainted.Add(_activeFrame))
+            {
+                DeferRepaint(_activeFrame, 250, "first activation");
+            }
+            _activationRepainted.RemoveWhere(h => !FrameNative.IsWindow(h));
         }
 
         // ------------------------------------------------------------------
@@ -362,8 +509,20 @@ namespace OfficeTabsAddin
                 || (_settings.HideWhenSingleTab && docs.Count <= 1);
             if (suspended)
             {
-                SuspendAllBars();
+                if (!_barsSuspended)
+                {
+                    _barsSuspended = true;
+                    RibbonLog.Write("Bars suspended: " + (!_settings.Visible
+                        ? "tab bar hidden in settings"
+                        : "single-tab auto-hide"));
+                }
+                SuspendAllBars("suspended");
                 return;
+            }
+            if (_barsSuspended)
+            {
+                _barsSuspended = false;
+                RibbonLog.Write("Bars resumed");
             }
 
             var wanted = new HashSet<IntPtr>();
@@ -376,48 +535,171 @@ namespace OfficeTabsAddin
                 if (frame != IntPtr.Zero) wanted.Add(frame);
             }
 
+            // Disposal with a grace period: a live frame that drops
+            // out of `wanted` for ONE reconcile (transient enumeration
+            // gap while the host shuffles windows) keeps its bar; only
+            // a dead frame window, or two consecutive misses, dispose
+            // it. Instant disposal on a transient gap is a prime
+            // suspect for "the tabs disappear until I click".
             var dead = new List<IntPtr>();
             foreach (IntPtr frame in _bars.Keys)
             {
-                if (!wanted.Contains(frame) || !FrameNative.IsWindow(frame)) dead.Add(frame);
+                if (wanted.Contains(frame))
+                {
+                    _barMissCounts.Remove(frame);
+                    continue;
+                }
+                if (!FrameNative.IsWindow(frame))
+                {
+                    dead.Add(frame);
+                    continue;
+                }
+                int misses;
+                _barMissCounts.TryGetValue(frame, out misses);
+                misses++;
+                _barMissCounts[frame] = misses;
+                if (misses >= 2) dead.Add(frame);
             }
-            foreach (IntPtr frame in dead) DisposeBar(frame);
+            foreach (IntPtr frame in dead)
+            {
+                DisposeBar(frame, FrameNative.IsWindow(frame)
+                    ? "frame not wanted for 2 consecutive reconciles"
+                    : "frame window gone");
+            }
 
             foreach (IntPtr frame in wanted)
             {
                 if (_bars.ContainsKey(frame)) continue;
+
+                // v2.3.2 DEFERRED EMBED: the bar is created now but
+                // NOT docked synchronously — docking inside the open/
+                // activate pulse shifts the document child before the
+                // host's first paint (the grey screen). The embed is
+                // queued ~300 ms out and retried until the frame has
+                // a document-area child; see TryDeferredEmbed.
                 var bar = new TabBarForm(this, frame);
                 _bars[frame] = bar;
-                bar.EnsureDocked();
+                var state = new FrameEmbedState
+                {
+                    FirstSeenMs = DeferClock.ElapsedMilliseconds,
+                    Attempts = 0,
+                    EmbedPending = true
+                };
+                _embedStates[frame] = state;
+                RibbonLog.WriteTimed("Bar created, embed deferred, frame 0x" + frame.ToString("X"));
+                IntPtr captured = frame;
+                Defer(300, delegate { TryDeferredEmbed(captured); });
                 if (_visuals.Count > 0) bar.RenderTabs(_visuals);
             }
 
-            foreach (TabBarForm bar in _bars.Values)
+            foreach (KeyValuePair<IntPtr, TabBarForm> pair in _bars)
             {
-                try { bar.MaintainDock(); }
+                // While an embed is pending, hands off: per-pulse
+                // MaintainDock would short-circuit the deferral by
+                // docking immediately (MaintainDock falls back to
+                // EnsureDocked when undocked).
+                FrameEmbedState state;
+                if (_embedStates.TryGetValue(pair.Key, out state) && state.EmbedPending) continue;
+                try { pair.Value.MaintainDock(); }
                 catch (Exception) { /* Next pulse retries. */ }
+            }
+
+            SelfHealActiveBar();
+        }
+
+        /// <summary>
+        /// The deferred embed itself. Runs ~300 ms after a frame's bar
+        /// was created; if the frame does not yet show a document-area
+        /// child (the host is still laying the window out), retries
+        /// every ~150 ms up to ~20 attempts and then embeds anyway
+        /// (best effort). After a successful embed the frame gets the
+        /// embed's own immediate repaint (inside EnsureDocked) PLUS a
+        /// second full repaint queued +200 ms later, in case the host
+        /// laid out after us.
+        /// </summary>
+        private void TryDeferredEmbed(IntPtr frame)
+        {
+            TabBarForm bar;
+            FrameEmbedState state;
+            if (!_bars.TryGetValue(frame, out bar)) return;               // disposed meanwhile
+            if (!_embedStates.TryGetValue(frame, out state)) return;
+            if (!state.EmbedPending) return;
+            if (!FrameNative.IsWindow(frame))
+            {
+                state.EmbedPending = false;
+                return;
+            }
+
+            state.Attempts++;
+            bool ready = FrameNative.HasLargeDirectChild(frame, bar.Handle);
+            if (!ready && state.Attempts < 20)
+            {
+                Defer(150, delegate { TryDeferredEmbed(frame); });
+                return;
+            }
+
+            state.EmbedPending = false;
+            try { bar.EnsureDocked(); }
+            catch (Exception) { /* MaintainDock retries on later pulses. */ }
+            RibbonLog.WriteTimed("Embed executed, frame 0x" + frame.ToString("X")
+                + ", attempts=" + state.Attempts + (ready ? "" : " (best effort: no document child seen)"));
+            DeferRepaint(frame, 200, "after embed");
+        }
+
+        /// <summary>
+        /// INVARIANT (v2.3.2): every VISIBLE host frame always has its
+        /// bar visible. The user filmed the tabs vanishing when he
+        /// returned to a window, reappearing only after a click. Any
+        /// path that hid/detached a bar without a guaranteed re-show
+        /// is healed here on every reconcile: if the ACTIVE frame's
+        /// bar is not window-visible (and no embed is pending for it),
+        /// re-dock/re-show it and repaint the frame.
+        /// </summary>
+        private void SelfHealActiveBar()
+        {
+            if (_activeFrame == IntPtr.Zero) return;
+            if (!FrameNative.IsWindow(_activeFrame)) return;
+            if (!FrameNative.IsWindowVisible(_activeFrame)) return;
+
+            TabBarForm bar;
+            if (!_bars.TryGetValue(_activeFrame, out bar)) return;
+            FrameEmbedState state;
+            if (_embedStates.TryGetValue(_activeFrame, out state) && state.EmbedPending) return;
+
+            if (!bar.IsBarVisible)
+            {
+                RibbonLog.Write("Bar self-heal: active frame's bar was not visible — re-docking, frame 0x"
+                    + _activeFrame.ToString("X"));
+                try { bar.EnsureDocked(); }
+                catch (Exception) { /* Next pulse retries. */ }
+                ForceRepaint(_activeFrame);
             }
         }
 
-        private void DisposeBar(IntPtr frame)
+        private void DisposeBar(IntPtr frame, string reason)
         {
             TabBarForm bar;
             if (!_bars.TryGetValue(frame, out bar)) return;
             _bars.Remove(frame);
+            _embedStates.Remove(frame);
+            _barMissCounts.Remove(frame);
+            RibbonLog.Write("Bar disposed (" + reason + "), frame 0x" + frame.ToString("X"));
             try { bar.DisposeBar(); }
             catch (Exception) { /* Frame may already be gone. */ }
         }
 
-        private void SuspendAllBars()
+        private void SuspendAllBars(string reason)
         {
-            foreach (IntPtr frame in new List<IntPtr>(_bars.Keys)) DisposeBar(frame);
+            foreach (IntPtr frame in new List<IntPtr>(_bars.Keys)) DisposeBar(frame, reason);
         }
 
-        /// <summary>Full teardown for Connect's disconnect path: restore all frames, dispose all bars.</summary>
+        /// <summary>Full teardown for Connect's disconnect path: stop deferred work, restore all frames, dispose all bars.</summary>
         public void Shutdown()
         {
+            try { _deferTimer.Stop(); } catch (Exception) { /* shutting down anyway */ }
+            _deferred.Clear();
             UnhideAllFrames();
-            SuspendAllBars();
+            SuspendAllBars("shutdown");
         }
 
         // ------------------------------------------------------------------
@@ -512,6 +794,22 @@ namespace OfficeTabsAddin
                     {
                         _settings.PushClosed(key);
                         dirty = true;
+                    }
+                }
+
+                // v2.3.2 new-document repaint: a previously unseen
+                // document key means a file was just opened — possibly
+                // into a frame Excel REUSED (no new frame, so no
+                // deferred embed fires for it). Queue a full repaint
+                // of its frame +250 ms out so a plain open paints even
+                // in the reused-frame case.
+                foreach (string key in current)
+                {
+                    if (_lastDocKeys.Contains(key)) continue;
+                    IntPtr frame;
+                    if (_docFrames.TryGetValue(key, out frame) && frame != IntPtr.Zero)
+                    {
+                        DeferRepaint(frame, 250, "new document");
                     }
                 }
             }
@@ -649,7 +947,7 @@ namespace OfficeTabsAddin
         {
             _settings.Visible = visible;
             _settings.Save();
-            if (!visible) SuspendAllBars();
+            if (!visible) SuspendAllBars("hidden by user");
             // When shown again, the next Connect pulse re-creates the bars.
         }
 
@@ -1215,5 +1513,63 @@ namespace OfficeTabsAddin
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, int flags);
+
+        // ---------------- v2.3.2: deferred-embed readiness probe ----------------
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left, Top, Right, Bottom; }
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetParent(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
+        /// <summary>
+        /// True when the frame already has a DOCUMENT-AREA child: a
+        /// direct child (other than `exclude`, the bar itself) whose
+        /// area is at least ~20% of the frame's client area. Same
+        /// no-hardcoded-class-names heuristic style as EmbeddedDock.
+        /// The deferred embed waits for this so the child shift never
+        /// lands before the host has laid out (and painted) the
+        /// document area.
+        /// </summary>
+        public static bool HasLargeDirectChild(IntPtr host, IntPtr exclude)
+        {
+            if (host == IntPtr.Zero) return false;
+            try
+            {
+                RECT client;
+                if (!GetClientRect(host, out client)) return false;
+                long clientArea = (long)(client.Right - client.Left) * (client.Bottom - client.Top);
+                if (clientArea <= 0) return false;
+
+                bool found = false;
+                EnumChildWindows(host, delegate (IntPtr child, IntPtr lParam)
+                {
+                    try
+                    {
+                        if (child == exclude) return true;
+                        if (GetParent(child) != host) return true;
+                        RECT wr;
+                        if (!GetWindowRect(child, out wr)) return true;
+                        long area = (long)(wr.Right - wr.Left) * (wr.Bottom - wr.Top);
+                        if (area * 5 >= clientArea) { found = true; return false; }
+                    }
+                    catch (Exception) { /* Skip a child that misbehaves. */ }
+                    return true;
+                }, IntPtr.Zero);
+                return found;
+            }
+            catch (Exception) { return false; }
+        }
     }
 }

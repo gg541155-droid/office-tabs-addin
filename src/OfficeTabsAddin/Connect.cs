@@ -26,6 +26,15 @@
 //     mode hides inactive documents at FRAME level (SW_HIDE), so the
 //     host has exactly one taskbar entry and no window can ever come
 //     forward unpainted. Connect only pulses the coordinator.
+//
+// v2.3.2 notes:
+//   * Pulses are COALESCED (250 ms spacing for the first 10 s after
+//     startup, 100 ms after, one trailing execution queued) so open/
+//     activate event bursts no longer storm the host UI thread.
+//   * The startup recovery enumerations + session restore are deferred
+//     to +500 ms after OnStartupComplete (they competed with the
+//     host's first paint — part of the grey-on-open defect).
+//   * RibbonLog gained a [+ms] timing clock reset at OnConnection.
 
 using System;
 using System.Collections.Generic;
@@ -68,6 +77,21 @@ namespace OfficeTabsAddin
         private HostEventSink _events;
         private bool _eventsActive;
 
+        // v2.3.2 pulse coalescing + deferred startup state.
+        // Pulses (host events + watchdog ticks) no longer run the
+        // coordinator directly: they REQUEST a pulse, and requests are
+        // coalesced — at most one execution per 250 ms during the
+        // first 10 s after startup (100 ms thereafter), with a single
+        // trailing execution queued instead of dropping requests. The
+        // switch path never comes through here (ActivateDocument calls
+        // the coordinator directly), so instant switching is unaffected.
+        private readonly Stopwatch _clock = new Stopwatch();
+        private long _startupCompleteMs = -1;
+        private long _lastPulseMs = -100000;
+        private bool _pulseTrailing;
+        private Timer _trailingTimer;
+        private Timer _startupTimer;
+
         // Low-level keyboard hook state (for Ctrl+Tab / Ctrl+Shift+Tab).
         private IntPtr _hookHandle;
         private LowLevelKeyboardProc _hookProc; // keep the delegate alive
@@ -82,10 +106,20 @@ namespace OfficeTabsAddin
 
         public void OnConnection(object application, ext_ConnectMode connectMode, object addInInst, ref Array custom)
         {
+            // v2.3.2 timing log: the clock starts here; every lifecycle
+            // entry until the first embed is [+ms]-prefixed.
+            RibbonLog.ResetClock();
+            RibbonLog.WriteTimed("OnConnection start");
+            _clock.Restart();
+
             _application = application;
+            // OnConnection keeps ONLY the settings load (allowed file
+            // I/O). Everything heavy — recovery enumerations, session
+            // restore — is deferred to OnStartupComplete + 500 ms so
+            // the host's first paint is never starved by us (H2).
             _settings = TabSettings.Load();
             _adapter = new HostAdapter(application);
-            RibbonLog.Write("OnConnection, host=" + _adapter.Kind);
+            RibbonLog.WriteTimed("OnConnection end, host=" + _adapter.Kind);
 
             if (_adapter.Kind == HostKind.Unknown)
             {
@@ -406,21 +440,23 @@ namespace OfficeTabsAddin
         public void OnStartupComplete(ref Array custom)
         {
             if (_adapter == null || _adapter.Kind == HostKind.Unknown) return;
+            RibbonLog.WriteTimed("OnStartupComplete");
+            _startupCompleteMs = _clock.ElapsedMilliseconds;
 
-            // Recovery (v2.1 single-window safety): if a previous add-in
-            // session crashed while document windows were hidden, unhide
-            // everything first so no window stays orphaned.
-            try { _adapter.UnhideAll(); } catch (Exception) { /* best effort */ }
-
-            // v2.3.1: same recovery at FRAME level — if a previous
-            // session died while frames were SW_HIDden, show them again
-            // (the coordinator's mode logic re-hides the inactive ones
-            // as designed; nothing stays stranded).
-            try { if (_bars != null) _bars.RecoverFrames(); } catch (Exception) { /* best effort */ }
-
-            // v2.3: session restore (opt-in, default OFF) — reopen the
-            // files that were open at the last CLEAN shutdown.
-            TrySessionRestore();
+            // v2.3.2: the recovery enumerations and session restore
+            // used to run HERE, synchronously — two full document
+            // enumerations (UnhideAll + RecoverFrames) plus file opens,
+            // all competing with the host's first paint (H2, a
+            // contributor to the grey-on-open defect). They now run on
+            // a one-shot +500 ms timer, after the engine is live; the
+            // coordinator's own per-pulse visibility logic is safe in
+            // the meantime (it only ever hides frames that are visible
+            // right now, and always keeps the active document's frame
+            // shown + repainted).
+            _startupTimer = new Timer();
+            _startupTimer.Interval = 500;
+            _startupTimer.Tick += OnStartupDeferred;
+            _startupTimer.Start();
 
             // v2.3 EVENT-DRIVEN ENGINE: subscribe to the host's own
             // Application events; every event runs one Pulse (refresh +
@@ -450,6 +486,42 @@ namespace OfficeTabsAddin
             _timer.Start();
 
             InstallKeyboardHook();
+            RibbonLog.WriteTimed("Engine started (events=" + _eventsActive + ")");
+        }
+
+        /// <summary>
+        /// v2.3.2 one-shot deferred startup work (+500 ms): the two
+        /// recovery enumerations and the session restore that used to
+        /// block OnStartupComplete. Runs once, then disposes itself.
+        /// </summary>
+        private void OnStartupDeferred(object sender, EventArgs e)
+        {
+            if (_startupTimer != null)
+            {
+                _startupTimer.Stop();
+                _startupTimer.Tick -= OnStartupDeferred;
+                _startupTimer.Dispose();
+                _startupTimer = null;
+            }
+            RibbonLog.WriteTimed("Deferred startup recovery begin");
+
+            // Recovery (v2.1 single-window safety): if a previous add-in
+            // session crashed while document windows were hidden, unhide
+            // everything first so no window stays orphaned.
+            try { if (_adapter != null) _adapter.UnhideAll(); } catch (Exception) { /* best effort */ }
+
+            // v2.3.1: same recovery at FRAME level — if a previous
+            // session died while frames were SW_HIDden, show them again
+            // (the coordinator's mode logic re-hides the inactive ones
+            // as designed; nothing stays stranded).
+            try { if (_bars != null) _bars.RecoverFrames(); } catch (Exception) { /* best effort */ }
+
+            // v2.3: session restore (opt-in, default OFF) — reopen the
+            // files that were open at the last CLEAN shutdown.
+            TrySessionRestore();
+
+            RibbonLog.WriteTimed("Deferred startup recovery end");
+            RequestPulse();
         }
 
         /// <summary>
@@ -517,38 +589,84 @@ namespace OfficeTabsAddin
 
         private void OnHostEvent()
         {
-            Pulse();
+            RequestPulse();
         }
 
         private void OnTimerTick(object sender, EventArgs e)
         {
-            Pulse();
+            RequestPulse();
         }
 
-        private void Pulse()
+        /// <summary>Minimum spacing between pulse executions: 250 ms during the first 10 s after startup, 100 ms after.</summary>
+        private long MinPulseIntervalMs(long nowMs)
+        {
+            bool inStartupWindow = _startupCompleteMs >= 0 && (nowMs - _startupCompleteMs) < 10000;
+            return inStartupWindow ? 250 : 100;
+        }
+
+        /// <summary>
+        /// v2.3.2 coalescing entry point for every pulse source (host
+        /// events, watchdog, polling fallback). Executes immediately
+        /// when the minimum spacing has elapsed; otherwise marks ONE
+        /// trailing execution, which a short-lived 50 ms timer runs as
+        /// soon as the spacing allows — requests are never dropped and
+        /// never storm the host UI thread during open/activate bursts.
+        /// </summary>
+        private void RequestPulse()
         {
             if (_bars == null || _adapter == null) return;
+            long now = _clock.ElapsedMilliseconds;
+            if (now - _lastPulseMs >= MinPulseIntervalMs(now))
+            {
+                _pulseTrailing = false;
+                ExecutePulse();
+                return;
+            }
+            if (!_pulseTrailing)
+            {
+                _pulseTrailing = true;
+                if (_trailingTimer == null)
+                {
+                    _trailingTimer = new Timer();
+                    _trailingTimer.Interval = 50;
+                    _trailingTimer.Tick += OnTrailingTick;
+                }
+                if (!_trailingTimer.Enabled) _trailingTimer.Start();
+            }
+        }
+
+        private void OnTrailingTick(object sender, EventArgs e)
+        {
+            if (!_pulseTrailing)
+            {
+                if (_trailingTimer != null) _trailingTimer.Stop();
+                return;
+            }
+            long now = _clock.ElapsedMilliseconds;
+            if (now - _lastPulseMs >= MinPulseIntervalMs(now))
+            {
+                _pulseTrailing = false;
+                if (_trailingTimer != null) _trailingTimer.Stop();
+                ExecutePulse();
+            }
+        }
+
+        private void ExecutePulse()
+        {
+            if (_bars == null || _adapter == null) return;
+            _lastPulseMs = _clock.ElapsedMilliseconds;
             try
             {
                 _tickCount++;
 
                 // v2.3.1: the coordinator resolves every document's
                 // frame itself; the active-window handle computed here
-                // only drives the windowChanged cadence hint.
+                // is only a hint.
                 IntPtr handle = _adapter.GetActiveDocumentWindowHandle();
                 if (handle == IntPtr.Zero) handle = _adapter.GetHostWindowHandle();
-
-                bool windowChanged = handle != IntPtr.Zero && handle != _lastDockHandle;
                 if (handle != IntPtr.Zero) _lastDockHandle = handle;
 
-                // Event mode + watchdog: reconcile every pulse (the
-                // signature check inside makes an unchanged cycle
-                // nearly free). Polling fallback keeps the v2.2
-                // cadence: every 5th tick, or on window change.
-                if (_eventsActive || _tickCount % 5 == 0 || windowChanged)
-                {
-                    _bars.Pulse(handle);
-                }
+                _bars.Pulse(handle);
             }
             catch (Exception)
             {
@@ -572,6 +690,21 @@ namespace OfficeTabsAddin
                 _timer.Dispose();
                 _timer = null;
             }
+            if (_trailingTimer != null)
+            {
+                _trailingTimer.Stop();
+                _trailingTimer.Tick -= OnTrailingTick;
+                _trailingTimer.Dispose();
+                _trailingTimer = null;
+            }
+            if (_startupTimer != null)
+            {
+                _startupTimer.Stop();
+                _startupTimer.Tick -= OnStartupDeferred;
+                _startupTimer.Dispose();
+                _startupTimer = null;
+            }
+            _pulseTrailing = false;
             UninstallKeyboardHook();
         }
 
@@ -760,6 +893,27 @@ namespace OfficeTabsAddin
     /// </summary>
     internal static class RibbonLog
     {
+        // v2.3.2: monotonic clock for the timing log. Reset at
+        // OnConnection; WriteTimed prefixes entries with [+ms] so a
+        // live test shows exactly where the seconds go (the grey-on-
+        // open defect was invisible without this).
+        private static readonly Stopwatch Clock = new Stopwatch();
+
+        public static void ResetClock()
+        {
+            Clock.Restart();
+        }
+
+        public static long ElapsedMs
+        {
+            get { return Clock.ElapsedMilliseconds; }
+        }
+
+        public static void WriteTimed(string message)
+        {
+            Write("[+" + Clock.ElapsedMilliseconds + " ms] " + message);
+        }
+
         public static void Write(string message)
         {
             try

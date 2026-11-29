@@ -60,6 +60,11 @@ namespace OfficeTabsAddin
         private bool _aboveRibbon;
         private int _maintainCalls;
 
+        // v2.3.2: number of times Maintain() had to re-apply the shift
+        // because the host moved a document child back up under the
+        // bar (see the invariant in Maintain). Logged as a count only.
+        private int _corrections;
+
         // v2.3: per-host layout cache. Switching between two document
         // windows re-attaches the bar again and again; when a window was
         // already shifted once and nothing about it changed (same client
@@ -370,7 +375,34 @@ namespace OfficeTabsAddin
 
                 bool sizeChanged = w != _lastClientWidth || h != _lastClientHeight;
                 _maintainCalls++;
-                if (!sizeChanged && (_maintainCalls % 10) != 0) return;
+
+                // v2.3.2 POSITION INVARIANT (the "row 1 hides under
+                // the bar" defect): every shifted document child must
+                // sit exactly at recorded Y + barHeight. Excel re-lays
+                // out its children on scroll-to-top / activation /
+                // resize / formula-bar changes and can move the
+                // document child back UP under the bar; the old code
+                // only re-applied on size or ribbon-height changes, so
+                // the overlap persisted. The check itself is cheap —
+                // one GetWindowRect per recorded child (usually one) —
+                // and runs on every (already throttled) Maintain; only
+                // a real deviation triggers a corrective Apply (a
+                // single SetWindowPos per child, no repaint storm).
+                bool deviated = false;
+                var origin = new POINT { X = 0, Y = 0 };
+                if (ClientToScreen(_host, ref origin))
+                {
+                    foreach (ChildInfo c in _docChildren)
+                    {
+                        if (!IsWindow(c.Hwnd)) continue;
+                        RECT wr;
+                        if (!GetWindowRect(c.Hwnd, out wr)) continue;
+                        int actualY = wr.Top - origin.Y;
+                        if (Math.Abs(actualY - (c.Y + _barHeight)) > 2) { deviated = true; break; }
+                    }
+                }
+
+                if (!sizeChanged && !deviated && (_maintainCalls % 10) != 0) return;
 
                 int ribbonBottom = BarY;
                 if (!_aboveRibbon)
@@ -378,11 +410,47 @@ namespace OfficeTabsAddin
                     ribbonBottom = ComputeRibbonBottom(EnumerateDirectChildren(_host, exclude));
                 }
 
-                if (!sizeChanged && ribbonBottom == BarY) return;
+                // The top-docked area changed height (formula bar
+                // expanded/collapsed, ribbon collapse): the document
+                // children's NATURAL tops (and, for bottom-anchored
+                // children, heights) move with it, so shift the
+                // recorded layout by the same delta before re-applying
+                // — otherwise we would fight the host's new layout
+                // with stale coordinates. Only the document children
+                // are in _docChildren: the formula bar and its
+                // container are never shifted (Attach's selection
+                // excludes them), so they can never be pushed down
+                // over the document.
+                int delta = ribbonBottom - BarY;
+                if (delta != 0)
+                {
+                    foreach (ChildInfo c in _docChildren)
+                    {
+                        c.Y += delta;
+                        if (c.BottomAnchored)
+                        {
+                            c.Height -= delta;
+                            if (c.Height < 0) c.Height = 0;
+                        }
+                    }
+                    BarY = ribbonBottom;
+                    _layoutCache.Remove(_host);
+                }
+
+                if (!sizeChanged && !deviated && delta == 0) return;
                 _lastClientWidth = w;
                 _lastClientHeight = h;
-                BarY = ribbonBottom;
                 Apply(_barHeight);
+
+                if (deviated && delta == 0)
+                {
+                    _corrections++;
+                    if (_corrections == 1 || (_corrections % 25) == 0)
+                    {
+                        RibbonLog.Write("Dock invariant: re-applied document shift after host re-layout (corrections="
+                            + _corrections + ")");
+                    }
+                }
             }
             catch (Exception) { /* Next tick retries. */ }
         }
