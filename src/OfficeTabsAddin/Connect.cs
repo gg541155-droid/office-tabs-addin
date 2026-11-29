@@ -74,6 +74,9 @@ namespace OfficeTabsAddin
         {
             StopTimerAndHook();
 
+            // Safety: never leave a document window hidden behind us.
+            try { if (_adapter != null) _adapter.UnhideAll(); } catch (Exception) { /* shutting down anyway */ }
+
             if (_tabBar != null)
             {
                 try { _tabBar.Close(); } catch (Exception) { /* shutting down anyway */ }
@@ -121,6 +124,17 @@ namespace OfficeTabsAddin
             "<toggleButton id=\"btnStyleNew\" label=\"New Style\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_StyleNew\" />" +
             "<toggleButton id=\"btnStyleClassic\" label=\"Classic Style\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_StyleClassic\" />" +
             "<toggleButton id=\"btnAboveRibbon\" label=\"Bar Above Ribbon\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Placement\" />" +
+            "<toggleButton id=\"btnWrapText\" label=\"Wrap Tab Text\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_WrapText\" />" +
+            "<toggleButton id=\"btnReminder\" label=\"Close Windows Reminder\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Reminder\" />" +
+            "<editBox id=\"edtTabWidth\" label=\"Tab Width\" getText=\"Ribbon_GetTabWidth\" onChange=\"Ribbon_TabWidthChanged\" />" +
+            "<menu id=\"mnuTabColor\" label=\"Selected Tab Color\">" +
+            "<button id=\"btnColorDefault\" label=\"Default\" onAction=\"Ribbon_SetColor\" />" +
+            "<button id=\"btnColorBlue\" label=\"Blue\" onAction=\"Ribbon_SetColor\" />" +
+            "<button id=\"btnColorGreen\" label=\"Green\" onAction=\"Ribbon_SetColor\" />" +
+            "<button id=\"btnColorOrange\" label=\"Orange\" onAction=\"Ribbon_SetColor\" />" +
+            "<button id=\"btnColorPurple\" label=\"Purple\" onAction=\"Ribbon_SetColor\" />" +
+            "<button id=\"btnColorRed\" label=\"Red\" onAction=\"Ribbon_SetColor\" />" +
+            "</menu>" +
             "<button id=\"btnSettings\" label=\"Settings / About\" imageMso=\"FileProperties\" onAction=\"Ribbon_Settings\" />" +
             "</group>" +
             "</tab>" +
@@ -140,6 +154,8 @@ namespace OfficeTabsAddin
                 case "btnStyleNew": return _settings.Style == TabStyle.New;
                 case "btnStyleClassic": return _settings.Style == TabStyle.Classic;
                 case "btnAboveRibbon": return _settings.Placement == BarPlacement.AboveRibbon;
+                case "btnWrapText": return _settings.WrapTabText;
+                case "btnReminder": return _settings.WarnOnCloseMultiple;
                 default: return false;
             }
         }
@@ -162,6 +178,7 @@ namespace OfficeTabsAddin
 
         public void Ribbon_CloseAll(IRibbonControl control)
         {
+            if (_tabBar != null) { _tabBar.CloseAllWithReminder(); return; }
             if (_adapter == null) return;
             foreach (DocItem doc in _adapter.GetDocuments()) _adapter.Close(doc);
         }
@@ -200,6 +217,57 @@ namespace OfficeTabsAddin
             InvalidateRibbon();
         }
 
+        public void Ribbon_WrapText(IRibbonControl control, bool pressed)
+        {
+            if (_settings == null) return;
+            _settings.WrapTabText = pressed;
+            _settings.Save();
+            if (_tabBar != null) _tabBar.ApplySettings();
+        }
+
+        public void Ribbon_Reminder(IRibbonControl control, bool pressed)
+        {
+            if (_settings == null) return;
+            _settings.WarnOnCloseMultiple = pressed;
+            _settings.Save();
+        }
+
+        public string Ribbon_GetTabWidth(IRibbonControl control)
+        {
+            return _settings != null ? _settings.MaxTabWidth.ToString() : "250";
+        }
+
+        public void Ribbon_TabWidthChanged(IRibbonControl control, string text)
+        {
+            if (_settings == null) return;
+            int width;
+            if (int.TryParse(text, out width))
+            {
+                if (width < 84) width = 84;
+                if (width > 500) width = 500;
+                _settings.MaxTabWidth = width;
+                _settings.Save();
+                if (_tabBar != null) _tabBar.ApplySettings();
+            }
+            InvalidateRibbon();
+        }
+
+        public void Ribbon_SetColor(IRibbonControl control)
+        {
+            if (_settings == null) return;
+            switch (control.Id)
+            {
+                case "btnColorBlue": _settings.SelectedTabColorName = "Blue"; break;
+                case "btnColorGreen": _settings.SelectedTabColorName = "Green"; break;
+                case "btnColorOrange": _settings.SelectedTabColorName = "Orange"; break;
+                case "btnColorPurple": _settings.SelectedTabColorName = "Purple"; break;
+                case "btnColorRed": _settings.SelectedTabColorName = "Red"; break;
+                default: _settings.SelectedTabColorName = "Default"; break;
+            }
+            _settings.Save();
+            if (_tabBar != null) _tabBar.ApplySettings();
+        }
+
         private void InvalidateRibbon()
         {
             try { if (_ribbonUi != null) _ribbonUi.Invalidate(); }
@@ -209,6 +277,11 @@ namespace OfficeTabsAddin
         public void OnStartupComplete(ref Array custom)
         {
             if (_adapter == null || _adapter.Kind == HostKind.Unknown) return;
+
+            // Recovery (v2.1 single-window safety): if a previous add-in
+            // session crashed while document windows were hidden, unhide
+            // everything first so no window stays orphaned.
+            try { _adapter.UnhideAll(); } catch (Exception) { /* best effort */ }
 
             _timer = new Timer();
             _timer.Interval = 150; // polling interval for docking (documented trade-off)
@@ -221,6 +294,10 @@ namespace OfficeTabsAddin
         public void OnBeginShutdown(ref Array custom)
         {
             StopTimerAndHook();
+
+            // Safety: restore visibility of all document windows before
+            // the host goes away.
+            try { if (_adapter != null) _adapter.UnhideAll(); } catch (Exception) { /* shutting down anyway */ }
         }
 
         // ------------------------------------------------------------------

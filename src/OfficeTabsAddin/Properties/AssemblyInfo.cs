@@ -17,5 +17,5 @@ using System.Runtime.InteropServices;
 // Type library ID for this assembly (keep stable across versions).
 [assembly: Guid("E180E761-BAA0-4709-A166-3DDEEEBC9511")]
 
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyFileVersion("2.1.0.0")]

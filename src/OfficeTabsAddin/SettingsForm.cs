@@ -25,6 +25,10 @@ namespace OfficeTabsAddin
         private CheckBox _colorCoding;
         private CheckBox _grouping;
         private ComboBox _placement;
+        private CheckBox _singleWindow;
+        private CheckBox _warnOnClose;
+        private CheckBox _wrapText;
+        private ComboBox _selectedColor;
 
         public SettingsForm(TabSettings settings)
         {
@@ -37,7 +41,7 @@ namespace OfficeTabsAddin
             MinimizeBox = false;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(360, 300);
+            ClientSize = new Size(360, 430);
             Font = new Font("Segoe UI", 9f);
 
             int y = 14;
@@ -73,6 +77,18 @@ namespace OfficeTabsAddin
 
             _grouping = new CheckBox { Text = "Document grouping", Left = 130, Top = y, Width = 200, Checked = settings.GroupingEnabled };
             Controls.Add(_grouping);
+            y += 26;
+
+            _singleWindow = new CheckBox { Text = "Single window (hide inactive)", Left = 130, Top = y, Width = 220, Checked = settings.SingleWindow };
+            Controls.Add(_singleWindow);
+            y += 26;
+
+            _warnOnClose = new CheckBox { Text = "Close windows reminder", Left = 130, Top = y, Width = 220, Checked = settings.WarnOnCloseMultiple };
+            Controls.Add(_warnOnClose);
+            y += 26;
+
+            _wrapText = new CheckBox { Text = "Wrap tab text", Left = 130, Top = y, Width = 200, Checked = settings.WrapTabText };
+            Controls.Add(_wrapText);
             y += 32;
 
             var placementLabel = new Label { Text = "Bar placement:", Left = 16, Top = y + 3, Width = 110 };
@@ -88,11 +104,27 @@ namespace OfficeTabsAddin
             _placement.Items.Add("Above Ribbon");
             _placement.SelectedIndex = settings.Placement == BarPlacement.AboveRibbon ? 1 : 0;
             Controls.Add(_placement);
+            y += 32;
+
+            var colorLabel = new Label { Text = "Selected tab color:", Left = 16, Top = y + 3, Width = 110 };
+            Controls.Add(colorLabel);
+            _selectedColor = new ComboBox
+            {
+                Left = 130,
+                Top = y,
+                Width = 180,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            string[] colors = { "Default", "Blue", "Green", "Orange", "Purple", "Red" };
+            _selectedColor.Items.AddRange(colors);
+            int colorIndex = Array.IndexOf(colors, settings.SelectedTabColorName ?? "Default");
+            _selectedColor.SelectedIndex = colorIndex >= 0 ? colorIndex : 0;
+            Controls.Add(_selectedColor);
             y += 40;
 
             var about = new Label
             {
-                Text = "Office Tabs v2.0 — original clean-room add-in.\nBrowser-style tabs for Excel, Word and PowerPoint.",
+                Text = "Office Tabs v2.1 — original clean-room add-in.\nBrowser-style tabs for Excel, Word and PowerPoint.",
                 Left = 16,
                 Top = y,
                 Width = 330,
@@ -118,6 +150,10 @@ namespace OfficeTabsAddin
             _settings.ColorCoding = _colorCoding.Checked;
             _settings.GroupingEnabled = _grouping.Checked;
             _settings.Placement = _placement.SelectedIndex == 1 ? BarPlacement.AboveRibbon : BarPlacement.BelowRibbon;
+            _settings.SingleWindow = _singleWindow.Checked;
+            _settings.WarnOnCloseMultiple = _warnOnClose.Checked;
+            _settings.WrapTabText = _wrapText.Checked;
+            _settings.SelectedTabColorName = Convert.ToString(_selectedColor.SelectedItem);
             _settings.Save();
         }
     }

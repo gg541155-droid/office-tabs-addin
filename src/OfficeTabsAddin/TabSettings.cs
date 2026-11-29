@@ -44,6 +44,16 @@ namespace OfficeTabsAddin
         public bool ColorCoding { get; set; }
         public bool GroupingEnabled { get; set; }
 
+        // v2.1 live-spec additions.
+        /// <summary>True single-window mode: hide inactive document windows (Excel/Word).</summary>
+        public bool SingleWindow { get; set; }
+        /// <summary>Warn before closing the visible window while hidden tabs exist.</summary>
+        public bool WarnOnCloseMultiple { get; set; }
+        /// <summary>Wrap tab titles to two lines in New style.</summary>
+        public bool WrapTabText { get; set; }
+        /// <summary>Active-tab colour preset name: Default/Blue/Green/Orange/Purple/Red.</summary>
+        public string SelectedTabColorName { get; set; }
+
         /// <summary>
         /// v2 document groups: document key (full path) -> group name.
         /// Persisted in the registry as one multi-line string
@@ -60,6 +70,10 @@ namespace OfficeTabsAddin
             MaxTabWidth = 250;
             ColorCoding = true;
             GroupingEnabled = true;
+            SingleWindow = true;
+            WarnOnCloseMultiple = true;
+            WrapTabText = true;
+            SelectedTabColorName = "Default";
             DocGroups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         }
 
@@ -143,6 +157,18 @@ namespace OfficeTabsAddin
                         object grouping = key.GetValue("GroupingEnabled");
                         if (grouping != null) settings.GroupingEnabled = Convert.ToInt32(grouping) != 0;
 
+                        object single = key.GetValue("SingleWindow");
+                        if (single != null) settings.SingleWindow = Convert.ToInt32(single) != 0;
+
+                        object warn = key.GetValue("WarnOnCloseMultiple");
+                        if (warn != null) settings.WarnOnCloseMultiple = Convert.ToInt32(warn) != 0;
+
+                        object wrap = key.GetValue("WrapTabText");
+                        if (wrap != null) settings.WrapTabText = Convert.ToInt32(wrap) != 0;
+
+                        object selColor = key.GetValue("SelectedTabColor");
+                        if (selColor != null) settings.SelectedTabColorName = Convert.ToString(selColor);
+
                         object groups = key.GetValue("DocGroups");
                         if (groups != null)
                         {
@@ -181,6 +207,10 @@ namespace OfficeTabsAddin
                         key.SetValue("MaxTabWidth", MaxTabWidth, RegistryValueKind.DWord);
                         key.SetValue("ColorCoding", ColorCoding ? 1 : 0, RegistryValueKind.DWord);
                         key.SetValue("GroupingEnabled", GroupingEnabled ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("SingleWindow", SingleWindow ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("WarnOnCloseMultiple", WarnOnCloseMultiple ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("WrapTabText", WrapTabText ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("SelectedTabColor", SelectedTabColorName ?? "Default", RegistryValueKind.String);
 
                         var lines = new List<string>();
                         foreach (KeyValuePair<string, string> pair in DocGroups)

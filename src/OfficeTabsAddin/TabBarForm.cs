@@ -68,8 +68,8 @@ namespace OfficeTabsAddin
 
             _strip = new TabStripControl();
             _strip.Dock = DockStyle.Fill;
-            _strip.TabActivated += delegate (DocItem doc) { _adapter.Activate(doc); };
-            _strip.TabCloseRequested += delegate (DocItem doc) { _adapter.Close(doc); };
+            _strip.TabActivated += delegate (DocItem doc) { ActivateDocument(doc); };
+            _strip.TabCloseRequested += delegate (DocItem doc) { OnCloseRequested(doc); };
             _strip.NewRequested += delegate { _adapter.CreateNew(); };
             _strip.TabContextMenuRequested += OnTabContextMenu;
             _strip.EmptyContextMenuRequested += delegate { ShowMainMenu(PointToClient(MousePosition)); };
@@ -101,6 +101,8 @@ namespace OfficeTabsAddin
             if (_strip.MaxTabWidth != _settings.MaxTabWidth) _strip.MaxTabWidth = _settings.MaxTabWidth;
             _strip.Classic = _settings.Style == TabStyle.Classic;
             _strip.ColorCoding = _settings.ColorCoding;
+            _strip.WrapText = _settings.WrapTabText;
+            _strip.SelectedTabColor = ParseSelectedTabColor();
             if (Height != BarHeight) Height = BarHeight;
         }
 
@@ -137,6 +139,88 @@ namespace OfficeTabsAddin
             // When shown again, the Connect timer re-docks on its next tick.
         }
 
+        /// <summary>Maps the persisted Selected Tab Color preset name to a colour (Empty = host default / tab accent).</summary>
+        private Color ParseSelectedTabColor()
+        {
+            switch ((_settings.SelectedTabColorName ?? "Default").Trim().ToLowerInvariant())
+            {
+                case "blue": return Color.FromArgb(31, 119, 180);
+                case "green": return Color.FromArgb(44, 160, 44);
+                case "orange": return Color.FromArgb(255, 127, 14);
+                case "purple": return Color.FromArgb(148, 103, 189);
+                case "red": return Color.FromArgb(214, 39, 40);
+                default: return Color.Empty;
+            }
+        }
+
+        /// <summary>
+        /// Tab switch in true single-window mode: show the target
+        /// document's window first, activate it, then refresh — the
+        /// refresh hides the previously visible window and the Connect
+        /// timer re-attaches this bar to the newly visible window.
+        /// </summary>
+        private void ActivateDocument(DocItem doc)
+        {
+            _adapter.SetWindowVisible(doc, true);
+            _adapter.Activate(doc);
+            RefreshTabs(true);
+        }
+
+        /// <summary>
+        /// Close click on a tab. When the ACTIVE tab is closed while
+        /// other (hidden) tabs exist, the reference product asks first —
+        /// see ShowCloseReminder. Other closes go straight through.
+        /// </summary>
+        private void OnCloseRequested(DocItem doc)
+        {
+            if (_settings.WarnOnCloseMultiple && _settings.SingleWindow
+                && doc.IsActive && _orderedDocs.Count > 1
+                && (_adapter.Kind == HostKind.Excel || _adapter.Kind == HostKind.Word))
+            {
+                CloseReminderResult result = ShowCloseReminder();
+                if (result == CloseReminderResult.CloseAll) { CloseAll(); return; }
+                if (result == CloseReminderResult.Cancel) return;
+                // CloseActive falls through to the plain close below.
+            }
+            _adapter.Close(doc);
+        }
+
+        /// <summary>Shows the close-windows reminder and persists "don't warn again" when ticked.</summary>
+        private CloseReminderResult ShowCloseReminder()
+        {
+            using (var dialog = new CloseReminderForm())
+            {
+                dialog.ShowDialog();
+                if (dialog.DontWarnAgain)
+                {
+                    _settings.WarnOnCloseMultiple = false;
+                    _settings.Save();
+                }
+                return dialog.Result;
+            }
+        }
+
+        /// <summary>
+        /// Close All with the reminder first (used by the bar menus and
+        /// the ribbon). With one document, or the warning disabled, it
+        /// closes everything immediately.
+        /// </summary>
+        public void CloseAllWithReminder()
+        {
+            if (_settings.WarnOnCloseMultiple && _orderedDocs.Count > 1)
+            {
+                CloseReminderResult result = ShowCloseReminder();
+                if (result == CloseReminderResult.Cancel) return;
+                if (result == CloseReminderResult.CloseActive)
+                {
+                    DocItem active = _orderedDocs.FirstOrDefault(d => d.IsActive);
+                    if (active != null) _adapter.Close(active);
+                    return;
+                }
+            }
+            CloseAll();
+        }
+
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
@@ -145,8 +229,11 @@ namespace OfficeTabsAddin
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
-            // Never leave a host window with shifted children behind.
+            // Never leave a host window with shifted children behind,
+            // and never leave a document window hidden (safety rule of
+            // single-window mode).
             if (_mode == DockMode.Embedded) DetachEmbedded();
+            try { _adapter.UnhideAll(); } catch (Exception) { /* shutting down anyway */ }
             base.OnFormClosed(e);
         }
 
@@ -203,7 +290,7 @@ namespace OfficeTabsAddin
             _orderedDocs = ordered;
 
             var parts = new List<string>();
-            foreach (DocItem d in ordered) parts.Add(d.Key + "|" + (d.IsActive ? "1" : "0") + "|" + _settings.GetGroup(d.Key));
+            foreach (DocItem d in ordered) parts.Add(d.Key + "|" + (d.IsActive ? "1" : "0") + "|" + (d.IsModified ? "M" : "") + "|" + _settings.GetGroup(d.Key));
             string signature = string.Join(";", parts.ToArray());
             if (!force && string.Equals(signature, _signature, StringComparison.Ordinal)) return;
             _signature = signature;
@@ -224,6 +311,21 @@ namespace OfficeTabsAddin
             }
             ApplyStripSettings();
             _strip.SetTabs(visuals);
+
+            // True single-window mode (Excel/Word): only the ACTIVE
+            // document's window stays visible; every other open
+            // document's window is hidden. The bar lives on the visible
+            // window. PowerPoint keeps activation-only behaviour.
+            // Safety: Connect unhides everything on startup (recovery)
+            // and on shutdown/disconnect, so a hidden window can never
+            // be orphaned by this add-in.
+            if (_settings.SingleWindow && (_adapter.Kind == HostKind.Excel || _adapter.Kind == HostKind.Word))
+            {
+                foreach (DocItem doc in ordered)
+                {
+                    _adapter.SetWindowVisible(doc, doc.IsActive);
+                }
+            }
         }
 
         private void OnTabReordered(int from, int to)
@@ -258,7 +360,7 @@ namespace OfficeTabsAddin
             menu.Items.Add(closeOthersItem);
 
             var closeAllItem = new ToolStripMenuItem("Close All");
-            closeAllItem.Click += delegate { CloseAll(); };
+            closeAllItem.Click += delegate { CloseAllWithReminder(); };
             menu.Items.Add(closeAllItem);
 
             menu.Items.Add(new ToolStripSeparator());
@@ -356,7 +458,7 @@ namespace OfficeTabsAddin
             menu.Items.Add(saveAllItem);
 
             var closeAllItem = new ToolStripMenuItem("Close All");
-            closeAllItem.Click += delegate { CloseAll(); };
+            closeAllItem.Click += delegate { CloseAllWithReminder(); };
             menu.Items.Add(closeAllItem);
 
             menu.Items.Add(new ToolStripSeparator());

@@ -32,6 +32,9 @@ namespace OfficeTabsAddin
         /// <summary>True when this is the host's currently active document.</summary>
         public bool IsActive { get; set; }
 
+        /// <summary>True when the document has unsaved changes (its Saved property is false).</summary>
+        public bool IsModified { get; set; }
+
         /// <summary>The underlying COM object (Workbook / Document / Presentation). Kept for activation and closing.</summary>
         public object ComObject { get; set; }
     }
@@ -155,11 +158,15 @@ namespace OfficeTabsAddin
                         dynamic doc = collection.Item(i);
                         if (doc == null) continue;
                         string key = GetKey(doc);
+                        bool modified = false;
+                        try { modified = !Convert.ToBoolean(doc.Saved); }
+                        catch (Exception) { /* Some documents do not expose Saved. */ }
                         result.Add(new DocItem
                         {
                             Key = key,
                             Title = GetTitle(doc),
                             IsActive = activeKey != null && string.Equals(key, activeKey, StringComparison.OrdinalIgnoreCase),
+                            IsModified = modified,
                             ComObject = doc
                         });
                     }
@@ -195,6 +202,40 @@ namespace OfficeTabsAddin
                 }
             }
             catch (Exception) { /* Document may already be closed. */ }
+        }
+
+        /// <summary>
+        /// Shows or hides a document's own window (v2.1 true single-window
+        /// mode). Excel: Workbook.Windows(1).Visible; Word:
+        /// Document.Windows(1).Visible. PowerPoint has no equivalent —
+        /// this is a deliberate no-op there (activation only).
+        /// </summary>
+        public void SetWindowVisible(DocItem item, bool visible)
+        {
+            if (item == null || item.ComObject == null) return;
+            if (Kind == HostKind.PowerPoint) return;
+            try
+            {
+                dynamic doc = item.ComObject;
+                dynamic window = doc.Windows.Item(1);
+                if (window != null) window.Visible = visible;
+            }
+            catch (Exception) { /* Window may already be gone. */ }
+        }
+
+        /// <summary>
+        /// Makes EVERY open document's window visible again. Called on
+        /// add-in startup (recovery: a previous crashed session must never
+        /// leave orphaned hidden windows) and on shutdown/disconnect
+        /// (safety: closing Office must never strand a hidden workbook).
+        /// </summary>
+        public void UnhideAll()
+        {
+            if (Kind == HostKind.PowerPoint) return;
+            foreach (DocItem item in GetDocuments())
+            {
+                SetWindowVisible(item, true);
+            }
         }
 
         /// <summary>Closes one document. Unsaved changes are left to the host's own prompt.</summary>

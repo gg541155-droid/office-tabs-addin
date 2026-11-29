@@ -59,6 +59,25 @@ namespace OfficeTabsAddin
         {
             return ColorCoding ? tab.Accent : Color.FromArgb(95, 120, 150);
         }
+
+        /// <summary>Wrap titles to two lines in New style (settings / ribbon toggle).</summary>
+        public bool WrapText { get; set; }
+
+        /// <summary>Optional override colour for the ACTIVE tab (Color.Empty = use the tab's own accent).</summary>
+        public Color SelectedTabColor { get; set; }
+
+        /// <summary>
+        /// Title as drawn, with the modified indicator: New style shows
+        /// "• " before the name, Classic style shows "*" after it
+        /// (matching the reference product's two looks).
+        /// </summary>
+        private string DisplayTitle(TabVisual tab)
+        {
+            string title = tab.Doc != null ? tab.Doc.Title : string.Empty;
+            bool modified = tab.Doc != null && tab.Doc.IsModified;
+            if (!modified) return title;
+            return Classic ? title + "*" : "• " + title;
+        }
         private const int Slant = 11;      // horizontal slant of the tab edges
         private const int CloseSize = 16;  // close "x" hit box
         private const int PlusWidth = 30;
@@ -96,6 +115,8 @@ namespace OfficeTabsAddin
                 | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
             Height = StripHeight;
             ColorCoding = true;
+            WrapText = true;
+            SelectedTabColor = Color.Empty;
             BackColor = Color.FromArgb(231, 231, 231);
             Font = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
         }
@@ -172,7 +193,7 @@ namespace OfficeTabsAddin
                     x += labelWidth + 2;
                 }
 
-                int width = TabWidth(tab.Doc != null ? tab.Doc.Title : string.Empty);
+                int width = TabWidth(DisplayTitle(tab));
                 var rect = new Rectangle(x, top, width, height);
                 _tabRects.Add(rect);
                 _regions.Add(new HitRegion { Bounds = rect, TabIndex = i, IsClose = false, IsPlus = false });
@@ -268,7 +289,8 @@ namespace OfficeTabsAddin
             }
 
             bool active = tab.Doc != null && tab.Doc.IsActive;
-            Color fill = active ? Tint(EffectiveAccent(tab), 0.45) : Tint(EffectiveAccent(tab), 0.86);
+            Color accent = (active && SelectedTabColor != Color.Empty) ? SelectedTabColor : EffectiveAccent(tab);
+            Color fill = active ? Tint(accent, 0.45) : Tint(EffectiveAccent(tab), 0.86);
             if (active) fill = Color.FromArgb(Math.Min(255, fill.R + 10), fill.G, fill.B);
 
             using (GraphicsPath path = TabPath(rect, active))
@@ -281,7 +303,7 @@ namespace OfficeTabsAddin
 
             // Accent strip along the bottom of the tab + dot before the title.
             Rectangle strip = new Rectangle(rect.Left + Slant / 2, rect.Bottom - 3, rect.Width - Slant, 3);
-            using (var brush = new SolidBrush(EffectiveAccent(tab)))
+            using (var brush = new SolidBrush(accent))
             {
                 g.FillRectangle(brush, strip);
                 g.FillEllipse(brush, rect.Left + Slant + 2, rect.Top + (rect.Height - 8) / 2, 8, 8);
@@ -290,8 +312,8 @@ namespace OfficeTabsAddin
             // Title.
             Rectangle textRect = new Rectangle(rect.Left + Slant + 14, rect.Top, rect.Width - Slant - CloseSize - 22, rect.Height - 3);
             TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
-            flags |= Classic ? TextFormatFlags.EndEllipsis : TextFormatFlags.WordBreak;
-            TextRenderer.DrawText(g, tab.Doc != null ? tab.Doc.Title : string.Empty, Font, textRect,
+            flags |= (Classic || !WrapText) ? TextFormatFlags.EndEllipsis : TextFormatFlags.WordBreak;
+            TextRenderer.DrawText(g, DisplayTitle(tab), Font, textRect,
                 Color.FromArgb(30, 30, 30), flags);
 
             // Close "x".
