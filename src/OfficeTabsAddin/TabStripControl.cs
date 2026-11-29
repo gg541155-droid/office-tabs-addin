@@ -33,6 +33,10 @@ namespace OfficeTabsAddin
         public Color Accent { get; set; }
         public string Group { get; set; }        // "" when ungrouped
         public string GroupLabel { get; set; }   // non-null only on the first tab of a group segment
+
+        // v2.2 additions.
+        public bool Locked { get; set; }         // locked tabs show a padlock and cannot be closed
+        public int ColorOverrideArgb { get; set; } // per-tab colour override; 0 = automatic accent
     }
 
     public sealed class TabStripControl : Control
@@ -55,8 +59,50 @@ namespace OfficeTabsAddin
         /// <summary>Color-coded tabs on/off (settings). Off = one neutral accent for every tab.</summary>
         public bool ColorCoding { get; set; }
 
+        // ---------------- v2.2 layout / behaviour options ----------------
+
+        /// <summary>Overflow behaviour: Compression (shrink tabs to fit one row) or MultiLine (wrap to more rows).</summary>
+        public TabLayoutMode LayoutMode { get; set; }
+
+        /// <summary>Display cap for tab titles, in characters (0 = no cap).</summary>
+        public int MaxTabWidthChars { get; set; }
+
+        /// <summary>Fixed tab width in px; 0 = natural width.</summary>
+        public int FixedTabWidth { get; set; }
+
+        /// <summary>Draw the active tab's title in bold.</summary>
+        public bool BoldActive { get; set; }
+
+        /// <summary>Draw the accent dot ("icon") before the title.</summary>
+        public bool ShowIcon { get; set; }
+
+        /// <summary>Middle-click on a tab closes it.</summary>
+        public bool MiddleClickEnabled { get; set; }
+
+        /// <summary>Tabs can be drag-reordered.</summary>
+        public bool DragEnabled { get; set; }
+
+        /// <summary>Base colour for inactive tabs when the user customizes tab colours (Empty = per-tab accents).</summary>
+        public Color NormalTabColor { get; set; }
+
+        private TabShape _shape = TabShape.Edge;
+
+        /// <summary>Tab shape variant (v2.2): Edge / Chrome / RightAngle / LeftRounded / RightRounded.</summary>
+        public TabShape Shape
+        {
+            get { return _shape; }
+            set { _shape = value; Invalidate(); }
+        }
+
+        /// <summary>Total height the strip needs with the current tabs (grows in MultiLine mode).</summary>
+        public int NeededHeight { get; private set; }
+
+        /// <summary>Raised when NeededHeight changes so the form can resize (embedded shift follows).</summary>
+        public event Action HeightChangedNeeded;
+
         private Color EffectiveAccent(TabVisual tab)
         {
+            if (tab.ColorOverrideArgb != 0) return Color.FromArgb(tab.ColorOverrideArgb);
             return ColorCoding ? tab.Accent : Color.FromArgb(95, 120, 150);
         }
 
@@ -74,6 +120,10 @@ namespace OfficeTabsAddin
         private string DisplayTitle(TabVisual tab)
         {
             string title = tab.Doc != null ? tab.Doc.Title : string.Empty;
+            if (MaxTabWidthChars > 0 && title.Length > MaxTabWidthChars)
+            {
+                title = title.Substring(0, MaxTabWidthChars) + "…";
+            }
             bool modified = tab.Doc != null && tab.Doc.IsModified;
             if (!modified) return title;
             return Classic ? title + "*" : "• " + title;
@@ -104,6 +154,8 @@ namespace OfficeTabsAddin
 
         public event Action<DocItem> TabActivated;
         public event Action<DocItem> TabCloseRequested;
+        public event Action<DocItem> TabDoubleClicked;
+        public event Action EmptyDoubleClicked;
         public event Action NewRequested;
         public event Action<DocItem, Point> TabContextMenuRequested;
         public event Action EmptyContextMenuRequested;
@@ -117,8 +169,32 @@ namespace OfficeTabsAddin
             ColorCoding = true;
             WrapText = true;
             SelectedTabColor = Color.Empty;
+            LayoutMode = TabLayoutMode.Compression;
+            MaxTabWidthChars = 85;
+            FixedTabWidth = 0;
+            BoldActive = true;
+            ShowIcon = true;
+            MiddleClickEnabled = true;
+            DragEnabled = true;
+            NormalTabColor = Color.Empty;
+            NeededHeight = StripHeight;
             BackColor = Color.FromArgb(231, 231, 231);
             Font = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
+        }
+
+        private Font _boldFont;
+
+        private Font BoldVariant
+        {
+            get
+            {
+                if (_boldFont == null || _boldFont.FontFamily != Font.FontFamily || _boldFont.Size != Font.Size)
+                {
+                    if (_boldFont != null) _boldFont.Dispose();
+                    _boldFont = new Font(Font, FontStyle.Bold);
+                }
+                return _boldFont;
+            }
         }
 
         /// <summary>Stable accent color for a document title (fixed palette, FNV-1a hash).</summary>
@@ -167,53 +243,117 @@ namespace OfficeTabsAddin
         // Layout
         // ------------------------------------------------------------------
 
+        private int RowHeight
+        {
+            get { return Classic ? 26 : 33; }
+        }
+
+        private int TopPad
+        {
+            get { return Classic ? 2 : 3; }
+        }
+
         private void BuildLayout()
         {
             _regions.Clear();
             _tabRects.Clear();
 
-            int x = 4;
-            int top = Classic ? 2 : 3;
-            int height = Height - top;
+            int avail = Math.Max(200, Width - 8);
+            int topPad = TopPad;
+            int rowHeight = RowHeight;
 
+            // Natural widths first (labels are never compressed).
+            var tabWidths = new List<int>();
+            var labelWidths = new List<int>();
+            int labelsTotal = 0;
+            int tabsTotal = 0;
             for (int i = 0; i < _tabs.Count; i++)
             {
                 TabVisual tab = _tabs[i];
-
+                int labelWidth = 0;
                 if (!string.IsNullOrEmpty(tab.GroupLabel))
                 {
-                    int labelWidth = Math.Max(34, TextRenderer.MeasureText(tab.GroupLabel, Font).Width + 14);
+                    labelWidth = Math.Max(34, TextRenderer.MeasureText(tab.GroupLabel, Font).Width + 14);
+                    labelsTotal += labelWidth + 2;
+                }
+                labelWidths.Add(labelWidth);
+                int w = TabWidth(tab);
+                tabWidths.Add(w);
+                tabsTotal += w - 6; // tabs overlap slightly, browser-style
+            }
+
+            // Compression: shrink every tab proportionally so the single
+            // row fits (floor 60 px) — the reference product's default.
+            if (LayoutMode == TabLayoutMode.Compression && _tabs.Count > 0)
+            {
+                int needed = labelsTotal + tabsTotal + PlusWidth + 6;
+                if (needed > avail && tabsTotal > 0)
+                {
+                    double factor = (double)Math.Max(60 * _tabs.Count, avail - labelsTotal - PlusWidth - 6) / tabsTotal;
+                    if (factor < 1.0)
+                    {
+                        for (int i = 0; i < tabWidths.Count; i++)
+                        {
+                            tabWidths[i] = Math.Max(60, (int)((tabWidths[i] - 6) * factor) + 6);
+                        }
+                    }
+                }
+            }
+
+            int x = 4;
+            int row = 0;
+            for (int i = 0; i < _tabs.Count; i++)
+            {
+                TabVisual tab = _tabs[i];
+                int y = topPad + row * rowHeight;
+
+                if (labelWidths[i] > 0)
+                {
+                    if (LayoutMode == TabLayoutMode.MultiLine && x > 4 && x + labelWidths[i] + tabWidths[i] > avail) { row++; x = 4; y = topPad + row * rowHeight; }
                     _regions.Add(new HitRegion
                     {
-                        Bounds = new Rectangle(x, top + 4, labelWidth, height - 8),
+                        Bounds = new Rectangle(x, y + 4, labelWidths[i], rowHeight - 8),
                         TabIndex = i,
                         IsClose = false,
                         IsPlus = false
                     });
-                    x += labelWidth + 2;
+                    x += labelWidths[i] + 2;
                 }
 
-                int width = TabWidth(DisplayTitle(tab));
-                var rect = new Rectangle(x, top, width, height);
+                if (LayoutMode == TabLayoutMode.MultiLine && x > 4 && x + tabWidths[i] > avail) { row++; x = 4; y = topPad + row * rowHeight; }
+
+                var rect = new Rectangle(x, y, tabWidths[i], rowHeight);
                 _tabRects.Add(rect);
                 _regions.Add(new HitRegion { Bounds = rect, TabIndex = i, IsClose = false, IsPlus = false });
                 _regions.Add(new HitRegion { Bounds = CloseRect(rect), TabIndex = i, IsClose = true, IsPlus = false });
-                x += width - 6; // tabs overlap slightly, browser-style
+                x += tabWidths[i] - 6;
             }
 
             _regions.Add(new HitRegion
             {
-                Bounds = new Rectangle(x + 2, top, PlusWidth, height),
+                Bounds = new Rectangle(x + 2, topPad + row * rowHeight, PlusWidth, rowHeight),
                 TabIndex = -1,
                 IsClose = false,
                 IsPlus = true
             });
+
+            int neededHeight = topPad + (row + 1) * rowHeight + 1;
+            if (neededHeight != NeededHeight)
+            {
+                NeededHeight = neededHeight;
+                if (HeightChangedNeeded != null) HeightChangedNeeded();
+            }
         }
 
-        private int TabWidth(string title)
+        private int TabWidth(TabVisual tab)
         {
-            int textWidth = TextRenderer.MeasureText(title ?? string.Empty, Font).Width;
+            if (FixedTabWidth > 0) return Math.Max(60, FixedTabWidth);
+            string title = DisplayTitle(tab);
+            Font measureFont = (BoldActive && tab.Doc != null && tab.Doc.IsActive) ? BoldVariant : Font;
+            int textWidth = TextRenderer.MeasureText(title ?? string.Empty, measureFont).Width;
             int width = textWidth + 52; // dot + padding + close box
+            if (tab.Locked) width += 16;
+            if (!ShowIcon) width -= 12;
             return Math.Max(TabMinWidth, Math.Min(_maxTabWidth, width));
         }
 
@@ -290,8 +430,20 @@ namespace OfficeTabsAddin
 
             bool active = tab.Doc != null && tab.Doc.IsActive;
             Color accent = (active && SelectedTabColor != Color.Empty) ? SelectedTabColor : EffectiveAccent(tab);
-            Color fill = active ? Tint(accent, 0.45) : Tint(EffectiveAccent(tab), 0.86);
-            if (active) fill = Color.FromArgb(Math.Min(255, fill.R + 10), fill.G, fill.B);
+            Color fill;
+            if (active)
+            {
+                fill = Tint(accent, 0.45);
+                fill = Color.FromArgb(Math.Min(255, fill.R + 10), fill.G, fill.B);
+            }
+            else if (NormalTabColor != Color.Empty)
+            {
+                fill = Tint(NormalTabColor, 0.78);
+            }
+            else
+            {
+                fill = Tint(EffectiveAccent(tab), 0.86);
+            }
 
             using (GraphicsPath path = TabPath(rect, active))
             using (var brush = new SolidBrush(fill))
@@ -306,15 +458,33 @@ namespace OfficeTabsAddin
             using (var brush = new SolidBrush(accent))
             {
                 g.FillRectangle(brush, strip);
-                g.FillEllipse(brush, rect.Left + Slant + 2, rect.Top + (rect.Height - 8) / 2, 8, 8);
+                if (ShowIcon)
+                {
+                    g.FillEllipse(brush, rect.Left + Slant + 2, rect.Top + (rect.Height - 8) / 2, 8, 8);
+                }
             }
 
-            // Title.
-            Rectangle textRect = new Rectangle(rect.Left + Slant + 14, rect.Top, rect.Width - Slant - CloseSize - 22, rect.Height - 3);
+            // Title (bold for the active tab when the option is on).
+            int textLeft = rect.Left + Slant + (ShowIcon ? 14 : 4);
+            int textWidth = rect.Width - Slant - CloseSize - 22 - (ShowIcon ? 0 : 10) - (tab.Locked ? 16 : 0);
+            Rectangle textRect = new Rectangle(textLeft, rect.Top, textWidth, rect.Height - 3);
             TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
             flags |= (Classic || !WrapText) ? TextFormatFlags.EndEllipsis : TextFormatFlags.WordBreak;
-            TextRenderer.DrawText(g, DisplayTitle(tab), Font, textRect,
+            TextRenderer.DrawText(g, DisplayTitle(tab), (active && BoldActive) ? BoldVariant : Font, textRect,
                 Color.FromArgb(30, 30, 30), flags);
+
+            // Padlock for locked tabs, just left of the close "x".
+            if (tab.Locked)
+            {
+                int lockCx = rect.Right - CloseSize - 18;
+                int lockCy = rect.Top + rect.Height / 2;
+                using (var pen = new Pen(Color.FromArgb(90, 90, 90), 1.3f))
+                using (var brush = new SolidBrush(Color.FromArgb(90, 90, 90)))
+                {
+                    g.DrawArc(pen, lockCx - 3, lockCy - 7, 6, 7, 180, 180);
+                    g.FillRectangle(brush, lockCx - 5, lockCy - 1, 10, 8);
+                }
+            }
 
             // Close "x".
             Rectangle close = CloseRect(rect);
@@ -342,17 +512,61 @@ namespace OfficeTabsAddin
             }
         }
 
-        private static GraphicsPath TabPath(Rectangle rect, bool active)
+        private GraphicsPath TabPath(Rectangle rect, bool active)
         {
             int top = active ? rect.Top : rect.Top + 2;
+            int bottom = rect.Bottom;
+            int h = bottom - top;
             var path = new GraphicsPath();
-            // Slanted trapezoid with slightly rounded top corners.
-            path.AddLine(rect.Left, rect.Bottom, rect.Left + Slant, top + 3);
-            path.AddArc(rect.Left + Slant, top, 8, 6, 180, 90);
-            path.AddLine(rect.Left + Slant + 4, top, rect.Right - Slant - 4, top);
-            path.AddArc(rect.Right - Slant - 8, top, 8, 6, 270, 90);
-            path.AddLine(rect.Right, rect.Bottom, rect.Left, rect.Bottom);
-            path.CloseFigure();
+
+            switch (_shape)
+            {
+                case TabShape.RightAngle:
+                    // Plain rectangle.
+                    path.AddRectangle(new Rectangle(rect.Left, top, rect.Width, h));
+                    break;
+
+                case TabShape.Chrome:
+                    // Rounded-top tab: generous top corners, straight sides
+                    // that flare slightly into the baseline.
+                    path.AddArc(rect.Left + 2, top, 14, 10, 180, 90);
+                    path.AddLine(rect.Left + 9, top, rect.Right - 9, top);
+                    path.AddArc(rect.Right - 16, top, 14, 10, 270, 90);
+                    path.AddLine(rect.Right - 2, top + 5, rect.Right - 2, bottom);
+                    path.AddLine(rect.Right - 2, bottom, rect.Left + 2, bottom);
+                    path.CloseFigure();
+                    break;
+
+                case TabShape.LeftRounded:
+                    // Rounded corners on the left side, square right side.
+                    path.AddArc(rect.Left, top, 12, 10, 180, 90);
+                    path.AddLine(rect.Left + 6, top, rect.Right, top);
+                    path.AddLine(rect.Right, top, rect.Right, bottom);
+                    path.AddLine(rect.Right, bottom, rect.Left + 3, bottom);
+                    path.AddArc(rect.Left, bottom - 10, 12, 10, 90, 90);
+                    path.CloseFigure();
+                    break;
+
+                case TabShape.RightRounded:
+                    // Rounded corners on the right side, square left side.
+                    path.AddLine(rect.Left, bottom, rect.Left, top);
+                    path.AddLine(rect.Left, top, rect.Right - 6, top);
+                    path.AddArc(rect.Right - 12, top, 12, 10, 270, 90);
+                    path.AddLine(rect.Right, top + 5, rect.Right, bottom - 5);
+                    path.AddArc(rect.Right - 12, bottom - 10, 12, 10, 0, 90);
+                    path.AddLine(rect.Right - 6, bottom, rect.Left, bottom);
+                    path.CloseFigure();
+                    break;
+
+                default: // TabShape.Edge — slanted trapezoid, slightly rounded top corners.
+                    path.AddLine(rect.Left, bottom, rect.Left + Slant, top + 3);
+                    path.AddArc(rect.Left + Slant, top, 8, 6, 180, 90);
+                    path.AddLine(rect.Left + Slant + 4, top, rect.Right - Slant - 4, top);
+                    path.AddArc(rect.Right - Slant - 8, top, 8, 6, 270, 90);
+                    path.AddLine(rect.Right, bottom, rect.Left, bottom);
+                    path.CloseFigure();
+                    break;
+            }
             return path;
         }
 
@@ -391,6 +605,7 @@ namespace OfficeTabsAddin
             base.OnMouseDown(e);
             if (e.Button == MouseButtons.Middle)
             {
+                if (!MiddleClickEnabled) return;
                 HitRegion hit = HitTest(e.Location, false);
                 if (hit != null && !hit.IsPlus && hit.TabIndex >= 0 && TabCloseRequested != null)
                 {
@@ -441,7 +656,7 @@ namespace OfficeTabsAddin
             if (_dragIndex >= 0 && e.Button == MouseButtons.Left)
             {
                 _dragCurrentX = e.X;
-                if (Math.Abs(e.X - _dragStartX) > 6) _dragging = true;
+                if (DragEnabled && Math.Abs(e.X - _dragStartX) > 6) _dragging = true;
                 if (_dragging) Invalidate();
             }
         }
@@ -481,10 +696,19 @@ namespace OfficeTabsAddin
         protected override void OnDoubleClick(EventArgs e)
         {
             base.OnDoubleClick(e);
-            // Double-click on empty strip space creates a new document.
             Point point = PointToClient(MousePosition);
             HitRegion hit = HitTest(point, false);
-            if (hit == null && NewRequested != null) NewRequested();
+            if (hit != null && !hit.IsPlus && hit.TabIndex >= 0)
+            {
+                // Double-click ON a tab: the form decides (option: close it).
+                if (TabDoubleClicked != null) TabDoubleClicked(_tabs[hit.TabIndex].Doc);
+            }
+            else if (hit == null && EmptyDoubleClicked != null)
+            {
+                // Double-click on empty strip space: the form decides
+                // (option "Double-click tab bar to create a new document").
+                EmptyDoubleClicked();
+            }
         }
 
         protected override void OnResize(EventArgs e)

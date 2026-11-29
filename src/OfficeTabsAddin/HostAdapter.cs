@@ -282,6 +282,113 @@ namespace OfficeTabsAddin
             catch (Exception) { /* Host refused (e.g. modal dialog open). */ }
         }
 
+        // ---------------- v2.2 additions ----------------
+
+        public string HostDisplayName
+        {
+            get
+            {
+                switch (Kind)
+                {
+                    case HostKind.Excel: return "Excel";
+                    case HostKind.Word: return "Word";
+                    case HostKind.PowerPoint: return "PowerPoint";
+                    default: return "Office";
+                }
+            }
+        }
+
+        /// <summary>File extensions this host opens natively (used by Favorites group-open filtering).</summary>
+        public string[] HostExtensions
+        {
+            get
+            {
+                switch (Kind)
+                {
+                    case HostKind.Excel: return new[] { ".xlsx", ".xlsm", ".xlsb", ".xls", ".csv" };
+                    case HostKind.Word: return new[] { ".docx", ".docm", ".doc", ".rtf" };
+                    case HostKind.PowerPoint: return new[] { ".pptx", ".pptm", ".ppt" };
+                    default: return new string[0];
+                }
+            }
+        }
+
+        /// <summary>Opens existing files in the host (Workbooks/Documents/Presentations.Open).</summary>
+        public void OpenFiles(IEnumerable<string> paths)
+        {
+            dynamic collection = GetCollection();
+            if (collection == null || paths == null) return;
+            foreach (string path in paths)
+            {
+                if (string.IsNullOrEmpty(path)) continue;
+                try { collection.Open(path); }
+                catch (Exception) { /* Missing file or host refused; skip it. */ }
+            }
+        }
+
+        /// <summary>
+        /// Excel only: the host's own GetOpenFilename dialog. Returns the
+        /// chosen paths, or null when unavailable/cancelled (the caller
+        /// then falls back to a WinForms dialog).
+        /// </summary>
+        public List<string> PickFilesWithHostDialog()
+        {
+            if (Kind != HostKind.Excel) return null;
+            try
+            {
+                object result = _app.GetOpenFilename(null, null, "Open", null, true);
+                if (result == null) return null;
+                if (result is bool) return null; // False = cancelled
+                var paths = new List<string>();
+                var single = result as string;
+                if (single != null) { paths.Add(single); return paths; }
+                var array = result as Array;
+                if (array != null)
+                {
+                    foreach (object item in array)
+                    {
+                        string s = Convert.ToString(item);
+                        if (!string.IsNullOrEmpty(s)) paths.Add(s);
+                    }
+                    return paths;
+                }
+                return null;
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>Saves a document under a new path (Save As).</summary>
+        public void SaveAs(DocItem item, string path)
+        {
+            if (item == null || item.ComObject == null || string.IsNullOrEmpty(path)) return;
+            try
+            {
+                dynamic doc = item.ComObject;
+                doc.SaveAs(path);
+            }
+            catch (Exception) { /* Host refused (format mismatch etc.). */ }
+        }
+
+        /// <summary>True when the document's own window is currently visible (best effort).</summary>
+        public bool IsWindowVisible(DocItem item)
+        {
+            if (item == null || item.ComObject == null) return false;
+            try
+            {
+                dynamic window = TryFirstWindow((dynamic)item.ComObject);
+                if (window != null) return Convert.ToBoolean(window.Visible);
+            }
+            catch (Exception) { /* fall through */ }
+            return false;
+        }
+
+        /// <summary>Quits the host application (its own save prompts still apply).</summary>
+        public void Quit()
+        {
+            try { _app.Quit(); }
+            catch (Exception) { /* Host may already be shutting down. */ }
+        }
+
         /// <summary>Extracts a window handle (Hwnd/HWND, 32- or 64-bit) from a window COM object.</summary>
         private static IntPtr TryHandleFromWindow(dynamic window)
         {

@@ -51,6 +51,15 @@ namespace OfficeTabsAddin
         private long _savedExStyle;
         private bool _stylesSaved;
 
+        // v2.2 state.
+        private int _currentBarHeight;
+        private bool _activeDetached;
+        private bool _singleHidden;
+        private FavoritesFile _favorites;
+
+        /// <summary>Raised after any favorites change so Connect can refresh the ribbon menus.</summary>
+        public event Action FavoritesChanged;
+
         public TabBarForm(HostAdapter adapter, TabSettings settings)
         {
             if (adapter == null) throw new ArgumentNullException("adapter");
@@ -66,10 +75,15 @@ namespace OfficeTabsAddin
             BackColor = Color.FromArgb(231, 231, 231);
             Font = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
 
+            _currentBarHeight = _settings.Style == TabStyle.Classic ? 28 : 36;
+
             _strip = new TabStripControl();
             _strip.Dock = DockStyle.Fill;
             _strip.TabActivated += delegate (DocItem doc) { ActivateDocument(doc); };
             _strip.TabCloseRequested += delegate (DocItem doc) { OnCloseRequested(doc); };
+            _strip.TabDoubleClicked += delegate (DocItem doc) { if (_settings.DoubleClickClose) OnCloseRequested(doc); };
+            _strip.EmptyDoubleClicked += delegate { if (_settings.DoubleClickBarNew) _adapter.CreateNew(); };
+            _strip.HeightChangedNeeded += OnStripHeightChanged;
             _strip.NewRequested += delegate { _adapter.CreateNew(); };
             _strip.TabContextMenuRequested += OnTabContextMenu;
             _strip.EmptyContextMenuRequested += delegate { ShowMainMenu(PointToClient(MousePosition)); };
@@ -83,17 +97,37 @@ namespace OfficeTabsAddin
             _menuButton.FlatStyle = FlatStyle.Flat;
             _menuButton.FlatAppearance.BorderSize = 0;
             _menuButton.Font = new Font("Segoe UI", 12f, FontStyle.Bold);
-            _menuButton.Click += delegate { ShowMainMenu(new Point(Width - 190, Height)); };
+            // v2.2 live spec: the ☰ button opens the DOCUMENT LIST (open
+            // documents, active one checked) — not a command menu. The
+            // command menu lives on right-click of empty bar area only.
+            _menuButton.Click += delegate { ShowDocumentList(); };
             Controls.Add(_menuButton);
             _menuButton.BringToFront();
 
             ApplyStripSettings();
         }
 
-        /// <summary>Bar height depends on the tab style: New is taller, Classic compact.</summary>
+        /// <summary>
+        /// Current bar height. Base height comes from the tab style
+        /// (New taller, Classic compact); in Multi-line layout the strip
+        /// reports a taller NeededHeight and the bar grows with it (the
+        /// embedded child-shift follows via re-attach).
+        /// </summary>
         public int BarHeight
         {
-            get { return _settings.Style == TabStyle.Classic ? 28 : 36; }
+            get { return _currentBarHeight; }
+        }
+
+        private void OnStripHeightChanged()
+        {
+            int needed = _strip.NeededHeight;
+            if (needed <= 0) return;
+            if (needed == _currentBarHeight) return;
+            _currentBarHeight = needed;
+            if (Height != needed) Height = needed;
+            // Re-attach so EmbeddedDock re-shifts the document area by
+            // the new height on the next Connect timer tick.
+            if (_mode == DockMode.Embedded) DetachEmbedded();
         }
 
         private void ApplyStripSettings()
@@ -102,7 +136,23 @@ namespace OfficeTabsAddin
             _strip.Classic = _settings.Style == TabStyle.Classic;
             _strip.ColorCoding = _settings.ColorCoding;
             _strip.WrapText = _settings.WrapTabText;
-            _strip.SelectedTabColor = ParseSelectedTabColor();
+            _strip.Shape = _settings.Shape;
+            _strip.LayoutMode = _settings.LayoutMode;
+            _strip.MaxTabWidthChars = _settings.MaxTabWidthChars;
+            _strip.FixedTabWidth = _settings.FixedTabWidth;
+            _strip.BoldActive = _settings.BoldActiveTab;
+            _strip.ShowIcon = _settings.ShowIconOnTab;
+            _strip.MiddleClickEnabled = _settings.MiddleClickClose;
+            _strip.DragEnabled = _settings.DragTabs;
+            _strip.NormalTabColor = _settings.CustomizeColors && _settings.NormalColorArgb != 0
+                ? Color.FromArgb(_settings.NormalColorArgb) : Color.Empty;
+            _strip.SelectedTabColor = _settings.CustomizeColors && _settings.SelectedColorArgb != 0
+                ? Color.FromArgb(_settings.SelectedColorArgb) : ParseSelectedTabColor();
+            float fontSize = _settings.TabFontSize > 0 ? _settings.TabFontSize : 9f;
+            if (Math.Abs(_strip.Font.Size - fontSize) > 0.01f)
+            {
+                _strip.Font = new Font("Segoe UI", fontSize, FontStyle.Regular, GraphicsUnit.Point);
+            }
             if (Height != BarHeight) Height = BarHeight;
         }
 
@@ -173,6 +223,10 @@ namespace OfficeTabsAddin
         /// </summary>
         private void OnCloseRequested(DocItem doc)
         {
+            // v2.2 Lock: a locked tab cannot be closed by any path we
+            // control (×, middle-click, double-click, Close menu item).
+            if (doc != null && _settings.IsLocked(doc.Key)) return;
+
             if (_settings.WarnOnCloseMultiple && _settings.SingleWindow
                 && doc.IsActive && _orderedDocs.Count > 1
                 && (_adapter.Kind == HostKind.Excel || _adapter.Kind == HostKind.Word))
@@ -183,6 +237,16 @@ namespace OfficeTabsAddin
                 // CloseActive falls through to the plain close below.
             }
             _adapter.Close(doc);
+        }
+
+        /// <summary>Closes every document in the list except locked ones (v2.2 Lock semantics).</summary>
+        private void CloseList(IEnumerable<DocItem> docs)
+        {
+            foreach (DocItem doc in docs)
+            {
+                if (_settings.IsLocked(doc.Key)) continue;
+                _adapter.Close(doc);
+            }
         }
 
         /// <summary>Shows the close-windows reminder and persists "don't warn again" when ticked.</summary>
@@ -214,7 +278,7 @@ namespace OfficeTabsAddin
                 if (result == CloseReminderResult.CloseActive)
                 {
                     DocItem active = _orderedDocs.FirstOrDefault(d => d.IsActive);
-                    if (active != null) _adapter.Close(active);
+                    if (active != null) OnCloseRequested(active);
                     return;
                 }
             }
@@ -290,10 +354,21 @@ namespace OfficeTabsAddin
             _orderedDocs = ordered;
 
             var parts = new List<string>();
-            foreach (DocItem d in ordered) parts.Add(d.Key + "|" + (d.IsActive ? "1" : "0") + "|" + (d.IsModified ? "M" : "") + "|" + _settings.GetGroup(d.Key));
+            foreach (DocItem d in ordered)
+            {
+                parts.Add(d.Key + "|" + (d.IsActive ? "1" : "0") + "|" + (d.IsModified ? "M" : "")
+                    + "|" + _settings.GetGroup(d.Key)
+                    + "|" + (_settings.IsLocked(d.Key) ? "L" : "")
+                    + "|" + _settings.GetTabColor(d.Key)
+                    + "|" + (_settings.IsDetached(d.Key) ? "D" : ""));
+            }
             string signature = string.Join(";", parts.ToArray());
             if (!force && string.Equals(signature, _signature, StringComparison.Ordinal)) return;
             _signature = signature;
+
+            DocItem activeDoc = ordered.FirstOrDefault(d => d.IsActive);
+            _activeDetached = activeDoc != null && _settings.IsDetached(activeDoc.Key);
+            _singleHidden = _settings.HideWhenSingleTab && ordered.Count <= 1;
 
             var visuals = new List<TabVisual>();
             string previousGroup = null;
@@ -305,7 +380,9 @@ namespace OfficeTabsAddin
                     Doc = doc,
                     Accent = TabStripControl.AccentFor(doc.Title),
                     Group = group,
-                    GroupLabel = !string.IsNullOrEmpty(group) && group != previousGroup ? group : null
+                    GroupLabel = !string.IsNullOrEmpty(group) && group != previousGroup ? group : null,
+                    Locked = _settings.IsLocked(doc.Key),
+                    ColorOverrideArgb = _settings.GetTabColor(doc.Key)
                 });
                 previousGroup = group;
             }
@@ -323,6 +400,13 @@ namespace OfficeTabsAddin
             {
                 foreach (DocItem doc in ordered)
                 {
+                    // v2.2: detached documents keep their own visible
+                    // top-level window — the hider never touches them.
+                    if (_settings.IsDetached(doc.Key))
+                    {
+                        _adapter.SetWindowVisible(doc, true);
+                        continue;
+                    }
                     _adapter.SetWindowVisible(doc, doc.IsActive);
                 }
             }
@@ -347,17 +431,70 @@ namespace OfficeTabsAddin
             menu.Show(_strip, location);
         }
 
+        // ------------------------------------------------------------------
+        // v2.2: full right-click tab menu (mirrors the reference product's
+        // menu photographed by the user; Help/Register are their branding
+        // and are intentionally skipped).
+        // ------------------------------------------------------------------
+
+        private static readonly Color[] TabColorPalette =
+        {
+            Color.FromArgb(214, 39, 40),   // red
+            Color.FromArgb(255, 127, 14),  // orange
+            Color.FromArgb(255, 193, 7),   // amber
+            Color.FromArgb(44, 160, 44),   // green
+            Color.FromArgb(23, 190, 207),  // teal
+            Color.FromArgb(31, 119, 180),  // blue
+            Color.FromArgb(148, 103, 189), // purple
+            Color.FromArgb(227, 119, 194), // pink
+            Color.FromArgb(140, 86, 75),   // brown
+            Color.FromArgb(127, 127, 127)  // grey
+        };
+
+        private static readonly string[] TabColorNames =
+        {
+            "Red", "Orange", "Amber", "Green", "Teal", "Blue", "Purple", "Pink", "Brown", "Grey"
+        };
+
         private ContextMenuStrip BuildTabMenu(DocItem doc)
         {
             var menu = new ContextMenuStrip();
+            bool locked = _settings.IsLocked(doc.Key);
+            bool saved = IsSavedPath(doc.Key);
+            int index = _orderedDocs.FindIndex(d => string.Equals(d.Key, doc.Key, StringComparison.OrdinalIgnoreCase));
+
+            var newItem = new ToolStripMenuItem("New");
+            newItem.Click += delegate { _adapter.CreateNew(); };
+            menu.Items.Add(newItem);
+
+            var openItem = new ToolStripMenuItem("Open...");
+            openItem.Click += delegate { OpenExisting(); };
+            menu.Items.Add(openItem);
+
+            menu.Items.Add(new ToolStripSeparator());
 
             var closeItem = new ToolStripMenuItem("Close");
-            closeItem.Click += delegate { _adapter.Close(doc); };
+            closeItem.Enabled = !locked;
+            closeItem.Click += delegate { OnCloseRequested(doc); };
             menu.Items.Add(closeItem);
 
-            var closeOthersItem = new ToolStripMenuItem("Close Others");
+            var closeOthersItem = new ToolStripMenuItem("Close Other");
             closeOthersItem.Click += delegate { CloseOthers(doc); };
             menu.Items.Add(closeOthersItem);
+
+            var closeLeftItem = new ToolStripMenuItem("Close Left");
+            closeLeftItem.Enabled = index > 0;
+            closeLeftItem.Click += delegate { CloseLeft(doc); };
+            menu.Items.Add(closeLeftItem);
+
+            var closeRightItem = new ToolStripMenuItem("Close Right");
+            closeRightItem.Enabled = index >= 0 && index < _orderedDocs.Count - 1;
+            closeRightItem.Click += delegate { CloseRight(doc); };
+            menu.Items.Add(closeRightItem);
+
+            var closeUnlockedItem = new ToolStripMenuItem("Close Unlocked");
+            closeUnlockedItem.Click += delegate { CloseUnlocked(); };
+            menu.Items.Add(closeUnlockedItem);
 
             var closeAllItem = new ToolStripMenuItem("Close All");
             closeAllItem.Click += delegate { CloseAllWithReminder(); };
@@ -369,9 +506,49 @@ namespace OfficeTabsAddin
             saveItem.Click += delegate { _adapter.Save(doc); };
             menu.Items.Add(saveItem);
 
+            var saveAsItem = new ToolStripMenuItem("Save As...");
+            saveAsItem.Click += delegate { SaveAsDocument(doc); };
+            menu.Items.Add(saveAsItem);
+
             var saveAllItem = new ToolStripMenuItem("Save All");
             saveAllItem.Click += delegate { _adapter.SaveAll(); };
             menu.Items.Add(saveAllItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            menu.Items.Add(BuildTabColorMenu(doc));
+
+            var openFolderItem = new ToolStripMenuItem("Open Folder");
+            openFolderItem.Enabled = saved;
+            openFolderItem.Click += delegate { OpenFolder(doc); };
+            menu.Items.Add(openFolderItem);
+
+            var newWindowItem = new ToolStripMenuItem("New in New Window");
+            newWindowItem.Click += delegate { NewInNewWindow(); };
+            menu.Items.Add(newWindowItem);
+
+            var openWindowItem = new ToolStripMenuItem("Open in New Window");
+            openWindowItem.Click += delegate { DetachDocument(doc); };
+            menu.Items.Add(openWindowItem);
+
+            // Rename only makes sense for a saved, unmodified file
+            // (greyed in the reference product otherwise, as in the
+            // user's screenshot).
+            var renameItem = new ToolStripMenuItem("Rename");
+            renameItem.Enabled = saved && !doc.IsModified;
+            renameItem.Click += delegate { RenameDocument(doc); };
+            menu.Items.Add(renameItem);
+
+            var lockItem = new ToolStripMenuItem("Lock");
+            lockItem.Checked = locked;
+            lockItem.CheckOnClick = false;
+            lockItem.Click += delegate
+            {
+                _settings.SetLocked(doc.Key, !_settings.IsLocked(doc.Key));
+                _settings.Save();
+                RefreshTabs(true);
+            };
+            menu.Items.Add(lockItem);
 
             if (_settings.GroupingEnabled)
             {
@@ -379,7 +556,450 @@ namespace OfficeTabsAddin
                 menu.Items.Add(BuildGroupMenu(doc));
             }
 
+            menu.Items.Add(new ToolStripSeparator());
+
+            var optionsItem = new ToolStripMenuItem("Options...");
+            optionsItem.Click += delegate { ShowSettingsDialog(); };
+            menu.Items.Add(optionsItem);
+
+            var exitItem = new ToolStripMenuItem("Exit " + _adapter.HostDisplayName);
+            exitItem.Click += delegate { _adapter.Quit(); };
+            menu.Items.Add(exitItem);
+
             return menu;
+        }
+
+        private ToolStripMenuItem BuildTabColorMenu(DocItem doc)
+        {
+            var root = new ToolStripMenuItem("Tab Color");
+            int current = _settings.GetTabColor(doc.Key);
+
+            var autoItem = new ToolStripMenuItem("Automatic");
+            autoItem.Checked = current == 0;
+            autoItem.Click += delegate
+            {
+                _settings.SetTabColor(doc.Key, 0);
+                _settings.Save();
+                RefreshTabs(true);
+            };
+            root.DropDownItems.Add(autoItem);
+            root.DropDownItems.Add(new ToolStripSeparator());
+
+            for (int i = 0; i < TabColorPalette.Length; i++)
+            {
+                Color color = TabColorPalette[i];
+                string name = TabColorNames[i];
+                var item = new ToolStripMenuItem(name);
+                item.Checked = current == color.ToArgb();
+                // Small colour swatch drawn from the preset itself.
+                var swatch = new Bitmap(12, 12);
+                using (Graphics g = Graphics.FromImage(swatch)) g.Clear(color);
+                item.Image = swatch;
+                int argb = color.ToArgb();
+                item.Click += delegate
+                {
+                    _settings.SetTabColor(doc.Key, argb);
+                    _settings.Save();
+                    RefreshTabs(true);
+                };
+                root.DropDownItems.Add(item);
+            }
+            return root;
+        }
+
+        private static bool IsSavedPath(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return false;
+            try { return System.IO.Path.IsPathRooted(key) && System.IO.File.Exists(key); }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>Open... : the host's own multi-select open dialog where available, else a WinForms dialog.</summary>
+        private void OpenExisting()
+        {
+            List<string> paths = null;
+            try { paths = _adapter.PickFilesWithHostDialog(); } catch (Exception) { paths = null; }
+            if (paths == null)
+            {
+                using (var dialog = new OpenFileDialog())
+                {
+                    dialog.Multiselect = true;
+                    dialog.Title = "Open";
+                    string exts = string.Join(";", _adapter.HostExtensions.Select(e => "*" + e).ToArray());
+                    dialog.Filter = _adapter.HostDisplayName + " files|" + exts + "|All files|*.*";
+                    if (dialog.ShowDialog() != DialogResult.OK) return;
+                    paths = new List<string>(dialog.FileNames);
+                }
+            }
+            if (paths.Count > 0) _adapter.OpenFiles(paths);
+        }
+
+        private void SaveAsDocument(DocItem doc)
+        {
+            using (var dialog = new SaveFileDialog())
+            {
+                dialog.Title = "Save As";
+                string exts = string.Join(";", _adapter.HostExtensions.Select(e => "*" + e).ToArray());
+                dialog.Filter = _adapter.HostDisplayName + " files|" + exts + "|All files|*.*";
+                if (IsSavedPath(doc.Key))
+                {
+                    dialog.InitialDirectory = System.IO.Path.GetDirectoryName(doc.Key);
+                    dialog.FileName = System.IO.Path.GetFileName(doc.Key);
+                }
+                else
+                {
+                    dialog.FileName = doc.Title;
+                }
+                if (dialog.ShowDialog() != DialogResult.OK) return;
+                _adapter.SaveAs(doc, dialog.FileName);
+                RefreshTabs(true);
+            }
+        }
+
+        private void OpenFolder(DocItem doc)
+        {
+            if (!IsSavedPath(doc.Key)) return;
+            try
+            {
+                System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + doc.Key + "\"");
+            }
+            catch (Exception) { /* Explorer unavailable: nothing sensible to fall back to. */ }
+        }
+
+        /// <summary>
+        /// Rename (v2.2 spec D): only for a saved, unmodified document —
+        /// close it, rename the file on disk, reopen it, and carry the
+        /// per-path records (group / colour / lock / detached) over to
+        /// the new path.
+        /// </summary>
+        private void RenameDocument(DocItem doc)
+        {
+            if (!IsSavedPath(doc.Key) || doc.IsModified) return;
+            string directory = System.IO.Path.GetDirectoryName(doc.Key);
+            string oldName = System.IO.Path.GetFileNameWithoutExtension(doc.Key);
+            string extension = System.IO.Path.GetExtension(doc.Key);
+
+            string newName = InputDialog.Prompt(this, "Rename", "New file name (without extension):", oldName);
+            if (string.IsNullOrEmpty(newName)) return;
+            newName = newName.Trim();
+            foreach (char c in System.IO.Path.GetInvalidFileNameChars())
+            {
+                newName = newName.Replace(c.ToString(), string.Empty);
+            }
+            if (newName.Length == 0 || string.Equals(newName, oldName, StringComparison.OrdinalIgnoreCase)) return;
+
+            string newPath = System.IO.Path.Combine(directory, newName + extension);
+            if (System.IO.File.Exists(newPath))
+            {
+                MessageBox.Show(this, "A file with that name already exists.", "Rename",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            string oldPath = doc.Key;
+            try
+            {
+                _adapter.Close(doc);
+                System.IO.File.Move(oldPath, newPath);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Rename failed: " + ex.Message, "Rename",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            _settings.RemapKey(oldPath, newPath);
+            _settings.Save();
+            _adapter.OpenFiles(new[] { newPath });
+            RefreshTabs(true);
+        }
+
+        /// <summary>
+        /// "Open in New Window" (v2.2 spec E, best-effort): the document
+        /// keeps its own native top-level window — it is unhidden, marked
+        /// detached so the single-window hider never hides it, and while
+        /// it is the active document this bar stays away (DockToHost).
+        /// </summary>
+        private void DetachDocument(DocItem doc)
+        {
+            if (doc == null || !IsSavedPath(doc.Key)) return;
+            _settings.SetDetached(doc.Key, true);
+            _settings.Save();
+            _adapter.SetWindowVisible(doc, true);
+            _adapter.Activate(doc);
+            RefreshTabs(true);
+        }
+
+        private void NewInNewWindow()
+        {
+            _adapter.CreateNew();
+            // The new document becomes active; mark it detached on the
+            // next refresh cycle once its key is known.
+            var timer = new Timer { Interval = 400 };
+            timer.Tick += delegate
+            {
+                timer.Stop();
+                timer.Dispose();
+                DocItem active = _adapter.GetDocuments().FirstOrDefault(d => d.IsActive);
+                if (active != null)
+                {
+                    _settings.SetDetached(active.Key, true);
+                    _settings.Save();
+                    RefreshTabs(true);
+                }
+            };
+            timer.Start();
+        }
+
+        // ------------------------------------------------------------------
+        // v2.2: ☰ document list + shortcut helpers
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// The ☰ button's menu: just the open documents' names with a
+        /// check on the active one; clicking a name switches to it
+        /// (exactly the reference product's behaviour).
+        /// </summary>
+        private void ShowDocumentList()
+        {
+            var menu = new ContextMenuStrip();
+            List<DocItem> docs = _orderedDocs.Count > 0 ? _orderedDocs : _adapter.GetDocuments();
+            foreach (DocItem doc in docs)
+            {
+                DocItem captured = doc;
+                string label = doc.Title + (doc.IsModified ? " *" : string.Empty);
+                var item = new ToolStripMenuItem(label);
+                item.Checked = doc.IsActive;
+                item.Click += delegate { ActivateDocument(captured); };
+                menu.Items.Add(item);
+            }
+            if (menu.Items.Count == 0)
+            {
+                var empty = new ToolStripMenuItem("(No documents open)");
+                empty.Enabled = false;
+                menu.Items.Add(empty);
+            }
+            menu.Show(this, new Point(Width - 220, Height));
+        }
+
+        /// <summary>Alt+1..Alt+9 handler target (called from Connect's keyboard hook).</summary>
+        public void SelectTabByIndex(int zeroBasedIndex)
+        {
+            if (zeroBasedIndex < 0 || zeroBasedIndex >= _orderedDocs.Count) return;
+            ActivateDocument(_orderedDocs[zeroBasedIndex]);
+        }
+
+        /// <summary>Ctrl+Q handler target (called from Connect's keyboard hook).</summary>
+        public void ToggleBarFromShortcut()
+        {
+            SetBarVisible(!_settings.Visible);
+        }
+
+        // ------------------------------------------------------------------
+        // v2.2 spec I: Favorites (light). Two scopes: this host's scope
+        // (e.g. "Excel") and the shared "Office" scope. Storage is the
+        // JSON file managed by FavoritesStore.
+        // ------------------------------------------------------------------
+
+        /// <summary>The favorites store, loaded lazily and shared with the ribbon callbacks.</summary>
+        public FavoritesFile Favorites
+        {
+            get
+            {
+                if (_favorites == null) _favorites = FavoritesStore.Load();
+                return _favorites;
+            }
+        }
+
+        /// <summary>Scope key for this host's own favorites (matches the group naming in the ribbon).</summary>
+        public string HostScope
+        {
+            get { return _adapter.Kind.ToString(); }
+        }
+
+        private void SaveFavorites()
+        {
+            FavoritesStore.Save(Favorites);
+            if (FavoritesChanged != null) FavoritesChanged();
+        }
+
+        private static List<string> SavedDocPaths(IEnumerable<DocItem> docs)
+        {
+            var paths = new List<string>();
+            foreach (DocItem d in docs)
+            {
+                if (IsSavedPath(d.Key) && !paths.Contains(d.Key, StringComparer.OrdinalIgnoreCase)) paths.Add(d.Key);
+            }
+            return paths;
+        }
+
+        /// <summary>Picks (or creates) the target group for an "Add" operation in a scope.</summary>
+        private FavGroupData PickTargetGroup(string scope, string scopeLabel)
+        {
+            List<FavGroupData> groups = FavoritesStore.GetGroups(Favorites, scope);
+            if (groups.Count == 0)
+            {
+                return FavoritesStore.GetOrCreateGroup(Favorites, scope, FavoritesStore.NextDefaultGroupName(Favorites, scope));
+            }
+            if (groups.Count == 1) return groups[0];
+            var names = groups.Select(g => g.Name).ToList();
+            string picked = GroupPickerForm.Pick(this, "Add to " + scopeLabel + " Favorites", names);
+            if (picked == null) return null;
+            return FavoritesStore.FindGroup(Favorites, scope, picked);
+        }
+
+        /// <summary>Ribbon "Add to Favorites": add the active document to a group in the scope.</summary>
+        public void FavAddActive(string scope, string scopeLabel)
+        {
+            DocItem active = _orderedDocs.FirstOrDefault(d => d.IsActive);
+            if (active == null || !IsSavedPath(active.Key))
+            {
+                MessageBox.Show(this, "The active document has not been saved yet.", "Favorites",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            FavGroupData group = PickTargetGroup(scope, scopeLabel);
+            if (group == null) return;
+            FavoritesStore.AddFile(group, active.Key);
+            SaveFavorites();
+        }
+
+        /// <summary>Ribbon "Add to Favorites": add every open (saved) document to a group in the scope.</summary>
+        public void FavAddAll(string scope, string scopeLabel)
+        {
+            List<string> paths = SavedDocPaths(_adapter.GetDocuments());
+            if (paths.Count == 0)
+            {
+                MessageBox.Show(this, "No saved documents are open.", "Favorites",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            FavGroupData group = PickTargetGroup(scope, scopeLabel);
+            if (group == null) return;
+            foreach (string path in paths) FavoritesStore.AddFile(group, path);
+            SaveFavorites();
+        }
+
+        /// <summary>One group-submenu action from the ribbon dynamic menus.</summary>
+        public void FavGroupAction(string scope, string groupName, string action)
+        {
+            FavGroupData group = FavoritesStore.FindGroup(Favorites, scope, groupName);
+            if (group == null && action != "add" && action != "addAll" && action != "addFiles")
+            {
+                return;
+            }
+
+            switch (action)
+            {
+                case "add":
+                    {
+                        DocItem active = _orderedDocs.FirstOrDefault(d => d.IsActive);
+                        if (active == null || !IsSavedPath(active.Key))
+                        {
+                            MessageBox.Show(this, "The active document has not been saved yet.", "Favorites",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            return;
+                        }
+                        if (group == null) group = FavoritesStore.GetOrCreateGroup(Favorites, scope, groupName);
+                        FavoritesStore.AddFile(group, active.Key);
+                        SaveFavorites();
+                        break;
+                    }
+                case "addAll":
+                    {
+                        if (group == null) group = FavoritesStore.GetOrCreateGroup(Favorites, scope, groupName);
+                        foreach (string path in SavedDocPaths(_adapter.GetDocuments())) FavoritesStore.AddFile(group, path);
+                        SaveFavorites();
+                        break;
+                    }
+                case "addFiles":
+                    {
+                        using (var dialog = new OpenFileDialog())
+                        {
+                            dialog.Multiselect = true;
+                            dialog.Title = "Add Files to this Group";
+                            string exts = string.Join(";", _adapter.HostExtensions.Select(e => "*" + e).ToArray());
+                            dialog.Filter = _adapter.HostDisplayName + " files|" + exts + "|All files|*.*";
+                            if (dialog.ShowDialog() != DialogResult.OK) return;
+                            if (group == null) group = FavoritesStore.GetOrCreateGroup(Favorites, scope, groupName);
+                            foreach (string path in dialog.FileNames) FavoritesStore.AddFile(group, path);
+                            SaveFavorites();
+                        }
+                        break;
+                    }
+                case "open":
+                    {
+                        // Office-scope groups may hold other hosts' files:
+                        // open only files this host can open.
+                        var mine = group.Files
+                            .Where(p => _adapter.HostExtensions.Contains(
+                                System.IO.Path.GetExtension(p) ?? string.Empty, StringComparer.OrdinalIgnoreCase))
+                            .ToList();
+                        if (mine.Count > 0) _adapter.OpenFiles(mine);
+                        break;
+                    }
+                case "close":
+                    {
+                        var targets = _adapter.GetDocuments()
+                            .Where(d => group.Files.Contains(d.Key, StringComparer.OrdinalIgnoreCase))
+                            .ToList();
+                        CloseList(targets);
+                        break;
+                    }
+                case "save":
+                    {
+                        foreach (DocItem d in _adapter.GetDocuments())
+                        {
+                            if (group.Files.Contains(d.Key, StringComparer.OrdinalIgnoreCase)) _adapter.Save(d);
+                        }
+                        break;
+                    }
+                case "organize":
+                    {
+                        using (var dialog = new OrganizeGroupForm(group))
+                        {
+                            dialog.ShowDialog(this);
+                            if (dialog.Deleted)
+                            {
+                                FavoritesStore.GetGroups(Favorites, scope).Remove(group);
+                                SaveFavorites();
+                            }
+                            else if (dialog.Changed)
+                            {
+                                SaveFavorites();
+                            }
+                        }
+                        break;
+                    }
+            }
+        }
+
+        /// <summary>Backup menu: export one scope to a JSON file chosen by the user.</summary>
+        public void FavExport(string scope, string scopeLabel)
+        {
+            using (var dialog = new SaveFileDialog())
+            {
+                dialog.Title = "Export " + scopeLabel + " Favorites";
+                dialog.Filter = "Favorites JSON|*.json|All files|*.*";
+                dialog.FileName = scopeLabel.Replace(" ", string.Empty) + "Favorites.json";
+                if (dialog.ShowDialog() != DialogResult.OK) return;
+                FavoritesStore.ExportScope(Favorites, scope, dialog.FileName);
+            }
+        }
+
+        /// <summary>Backup menu: import a favorites JSON file, merging into the current store.</summary>
+        public void FavImport()
+        {
+            using (var dialog = new OpenFileDialog())
+            {
+                dialog.Title = "Import Favorites";
+                dialog.Filter = "Favorites JSON|*.json|All files|*.*";
+                if (dialog.ShowDialog() != DialogResult.OK) return;
+                int added = FavoritesStore.ImportMerge(Favorites, dialog.FileName);
+                SaveFavorites();
+                MessageBox.Show(this, "Imported " + added + " group(s).", "Favorites",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
         }
 
         private ToolStripMenuItem BuildGroupMenu(DocItem doc)
@@ -498,23 +1118,33 @@ namespace OfficeTabsAddin
 
         private void CloseOthers(DocItem keep)
         {
-            foreach (DocItem doc in _adapter.GetDocuments())
-            {
-                if (!string.Equals(doc.Key, keep.Key, StringComparison.OrdinalIgnoreCase))
-                {
-                    _adapter.Close(doc);
-                }
-            }
+            CloseList(_adapter.GetDocuments()
+                .Where(d => !string.Equals(d.Key, keep.Key, StringComparison.OrdinalIgnoreCase)));
             _adapter.Activate(keep);
+        }
+
+        private void CloseLeft(DocItem doc)
+        {
+            int index = _orderedDocs.FindIndex(d => string.Equals(d.Key, doc.Key, StringComparison.OrdinalIgnoreCase));
+            if (index <= 0) return;
+            CloseList(_orderedDocs.Take(index).ToList());
+        }
+
+        private void CloseRight(DocItem doc)
+        {
+            int index = _orderedDocs.FindIndex(d => string.Equals(d.Key, doc.Key, StringComparison.OrdinalIgnoreCase));
+            if (index < 0) return;
+            CloseList(_orderedDocs.Skip(index + 1).ToList());
+        }
+
+        private void CloseUnlocked()
+        {
+            CloseList(_adapter.GetDocuments());
         }
 
         private void CloseAll()
         {
-            List<DocItem> docs = _adapter.GetDocuments();
-            foreach (DocItem doc in docs)
-            {
-                _adapter.Close(doc);
-            }
+            CloseList(_adapter.GetDocuments());
         }
 
         /// <summary>Cycles activation to the next (or previous) document. Used by Ctrl+Tab handling in Connect.</summary>
@@ -548,7 +1178,11 @@ namespace OfficeTabsAddin
         /// </summary>
         public void DockToHost(IntPtr hostHandle)
         {
-            if (!_settings.Visible)
+            // v2.2: bar stays away when the user hid it, when the active
+            // document is detached ("Open in New Window" — it keeps its
+            // own native window with no bar), or when "Hide tab bar when
+            // there is one tab" applies.
+            if (!_settings.Visible || _activeDetached || _singleHidden)
             {
                 if (_mode == DockMode.Embedded) DetachEmbedded();
                 _mode = DockMode.None;

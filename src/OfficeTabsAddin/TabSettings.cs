@@ -30,6 +30,23 @@ namespace OfficeTabsAddin
         AboveRibbon = 1
     }
 
+    /// <summary>v2.2: overflow behaviour of the tab strip (mirrors the reference product's Layout option).</summary>
+    public enum TabLayoutMode
+    {
+        Compression = 0,
+        MultiLine = 1
+    }
+
+    /// <summary>v2.2: tab SHAPE variants (the reference product's ribbon Style dropdown), separate from New/Classic.</summary>
+    public enum TabShape
+    {
+        Edge = 0,        // slanted trapezoid ("Imitate Edge") — the v2 look
+        Chrome = 1,      // rounded-top tab ("Imitate Chrome")
+        RightAngle = 2,  // plain rectangle
+        LeftRounded = 3, // rounded corners on the left side
+        RightRounded = 4 // rounded corners on the right side
+    }
+
     public sealed class TabSettings
     {
         private const string KeyPath = @"Software\OfficeTabsAddin";
@@ -54,6 +71,42 @@ namespace OfficeTabsAddin
         /// <summary>Active-tab colour preset name: Default/Blue/Green/Orange/Purple/Red.</summary>
         public string SelectedTabColorName { get; set; }
 
+        // v2.2 additions (Options dialog "General & Position" / "Style & Color").
+        public bool DoubleClickClose { get; set; }
+        public bool MiddleClickClose { get; set; }
+        public bool DragTabs { get; set; }
+        public bool BoldActiveTab { get; set; }
+        public bool ShowIconOnTab { get; set; }
+        public bool AltNSelect { get; set; }
+        public bool CtrlQToggle { get; set; }
+        public TabLayoutMode LayoutMode { get; set; }
+        /// <summary>Max tab width expressed in characters (reference default 85).</summary>
+        public int MaxTabWidthChars { get; set; }
+        /// <summary>Fixed tab width in px; 0 = off (reference default 150 when enabled).</summary>
+        public int FixedTabWidth { get; set; }
+        public int TabFontSize { get; set; }
+        public bool CustomizeColors { get; set; }
+        /// <summary>Custom selected-tab colour as ARGB int; 0 = unset.</summary>
+        public int SelectedColorArgb { get; set; }
+        /// <summary>Custom normal-tab colour as ARGB int; 0 = unset.</summary>
+        public int NormalColorArgb { get; set; }
+
+        /// <summary>v2.2: tab shape variant (Edge/Chrome/RightAngle/LeftRounded/RightRounded).</summary>
+        public TabShape Shape { get; set; }
+        /// <summary>v2.2 "More Options": auto-hide the bar while only one document is open.</summary>
+        public bool HideWhenSingleTab { get; set; }
+        /// <summary>v2.2 "More Options": double-click on empty bar area creates a new document.</summary>
+        public bool DoubleClickBarNew { get; set; }
+
+        /// <summary>v2.2: locked documents (full paths). A locked tab cannot be closed.</summary>
+        public HashSet<string> LockedDocs { get; private set; }
+
+        /// <summary>v2.2: per-document tab colour overrides: full path -> ARGB int.</summary>
+        public Dictionary<string, int> TabColors { get; private set; }
+
+        /// <summary>v2.2: detached documents (full paths) whose windows stay separate (never hidden).</summary>
+        public HashSet<string> DetachedDocs { get; private set; }
+
         /// <summary>
         /// v2 document groups: document key (full path) -> group name.
         /// Persisted in the registry as one multi-line string
@@ -75,6 +128,75 @@ namespace OfficeTabsAddin
             WrapTabText = true;
             SelectedTabColorName = "Default";
             DocGroups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            DoubleClickClose = true;
+            MiddleClickClose = true;
+            DragTabs = true;
+            BoldActiveTab = true;
+            ShowIconOnTab = true;
+            AltNSelect = false;
+            CtrlQToggle = true;
+            LayoutMode = TabLayoutMode.Compression;
+            MaxTabWidthChars = 85;
+            FixedTabWidth = 0;
+            TabFontSize = 9;
+            CustomizeColors = false;
+            SelectedColorArgb = 0;
+            NormalColorArgb = 0;
+            LockedDocs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            TabColors = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            DetachedDocs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            Shape = TabShape.Edge;
+            HideWhenSingleTab = false;
+            DoubleClickBarNew = true;
+        }
+
+        public bool IsLocked(string docKey)
+        {
+            return !string.IsNullOrEmpty(docKey) && LockedDocs.Contains(docKey);
+        }
+
+        public void SetLocked(string docKey, bool locked)
+        {
+            if (string.IsNullOrEmpty(docKey)) return;
+            if (locked) LockedDocs.Add(docKey); else LockedDocs.Remove(docKey);
+        }
+
+        public bool IsDetached(string docKey)
+        {
+            return !string.IsNullOrEmpty(docKey) && DetachedDocs.Contains(docKey);
+        }
+
+        public void SetDetached(string docKey, bool detached)
+        {
+            if (string.IsNullOrEmpty(docKey)) return;
+            if (detached) DetachedDocs.Add(docKey); else DetachedDocs.Remove(docKey);
+        }
+
+        /// <summary>Per-tab colour override as ARGB, or 0 when the tab uses automatic colour-coding.</summary>
+        public int GetTabColor(string docKey)
+        {
+            int argb;
+            return !string.IsNullOrEmpty(docKey) && TabColors.TryGetValue(docKey, out argb) ? argb : 0;
+        }
+
+        public void SetTabColor(string docKey, int argb)
+        {
+            if (string.IsNullOrEmpty(docKey)) return;
+            if (argb == 0) TabColors.Remove(docKey); else TabColors[docKey] = argb;
+        }
+
+        /// <summary>Moves every per-path record (group, lock, colour, detached) from an old path to a new one (Rename).</summary>
+        public void RemapKey(string oldKey, string newKey)
+        {
+            if (string.IsNullOrEmpty(oldKey) || string.IsNullOrEmpty(newKey)) return;
+            string group;
+            if (DocGroups.TryGetValue(oldKey, out group)) { DocGroups.Remove(oldKey); DocGroups[newKey] = group; }
+            int argb;
+            if (TabColors.TryGetValue(oldKey, out argb)) { TabColors.Remove(oldKey); TabColors[newKey] = argb; }
+            if (LockedDocs.Remove(oldKey)) LockedDocs.Add(newKey);
+            if (DetachedDocs.Remove(oldKey)) DetachedDocs.Add(newKey);
         }
 
         /// <summary>Returns the group name for a document key, or "" when ungrouped.</summary>
@@ -182,6 +304,64 @@ namespace OfficeTabsAddin
                                 }
                             }
                         }
+
+                        // v2.2 values.
+                        settings.DoubleClickClose = ReadBool(key, "DoubleClickClose", settings.DoubleClickClose);
+                        settings.MiddleClickClose = ReadBool(key, "MiddleClickClose", settings.MiddleClickClose);
+                        settings.DragTabs = ReadBool(key, "DragTabs", settings.DragTabs);
+                        settings.BoldActiveTab = ReadBool(key, "BoldActiveTab", settings.BoldActiveTab);
+                        settings.ShowIconOnTab = ReadBool(key, "ShowIconOnTab", settings.ShowIconOnTab);
+                        settings.AltNSelect = ReadBool(key, "AltNSelect", settings.AltNSelect);
+                        settings.CtrlQToggle = ReadBool(key, "CtrlQToggle", settings.CtrlQToggle);
+                        settings.CustomizeColors = ReadBool(key, "CustomizeColors", settings.CustomizeColors);
+
+                        object layout = key.GetValue("LayoutMode");
+                        if (layout != null && string.Equals(Convert.ToString(layout), "MultiLine", StringComparison.OrdinalIgnoreCase))
+                        {
+                            settings.LayoutMode = TabLayoutMode.MultiLine;
+                        }
+
+                        object shape = key.GetValue("TabShape");
+                        if (shape != null)
+                        {
+                            TabShape parsedShape;
+                            if (Enum.TryParse(Convert.ToString(shape), true, out parsedShape))
+                                settings.Shape = parsedShape;
+                        }
+                        settings.HideWhenSingleTab = ReadBool(key, "HideWhenSingleTab", settings.HideWhenSingleTab);
+                        settings.DoubleClickBarNew = ReadBool(key, "DoubleClickBarNew", settings.DoubleClickBarNew);
+
+                        settings.MaxTabWidthChars = ReadInt(key, "MaxTabWidthChars", settings.MaxTabWidthChars, 10, 300);
+                        settings.FixedTabWidth = ReadInt(key, "FixedTabWidth", settings.FixedTabWidth, 0, 600);
+                        settings.TabFontSize = ReadInt(key, "TabFontSize", settings.TabFontSize, 7, 14);
+                        settings.SelectedColorArgb = ReadInt(key, "SelectedColorArgb", 0, int.MinValue, int.MaxValue);
+                        settings.NormalColorArgb = ReadInt(key, "NormalColorArgb", 0, int.MinValue, int.MaxValue);
+
+                        object locked = key.GetValue("LockedDocs");
+                        if (locked != null)
+                        {
+                            foreach (string line in Convert.ToString(locked).Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                                settings.LockedDocs.Add(line.Trim());
+                        }
+                        object detached = key.GetValue("DetachedDocs");
+                        if (detached != null)
+                        {
+                            foreach (string line in Convert.ToString(detached).Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                                settings.DetachedDocs.Add(line.Trim());
+                        }
+                        object tabColors = key.GetValue("TabColors");
+                        if (tabColors != null)
+                        {
+                            foreach (string line in Convert.ToString(tabColors).Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                            {
+                                int tab = line.LastIndexOf('\t');
+                                int argb;
+                                if (tab > 0 && tab < line.Length - 1 && int.TryParse(line.Substring(tab + 1), out argb))
+                                {
+                                    settings.TabColors[line.Substring(0, tab)] = argb;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -190,6 +370,22 @@ namespace OfficeTabsAddin
                 // Defaults are fine when the key does not exist yet.
             }
             return settings;
+        }
+
+        private static bool ReadBool(RegistryKey key, string name, bool fallback)
+        {
+            object value = key.GetValue(name);
+            return value != null ? Convert.ToInt32(value) != 0 : fallback;
+        }
+
+        private static int ReadInt(RegistryKey key, string name, int fallback, int min, int max)
+        {
+            object value = key.GetValue(name);
+            if (value == null) return fallback;
+            int parsed = Convert.ToInt32(value);
+            if (parsed < min) return min;
+            if (parsed > max) return max;
+            return parsed;
         }
 
         public void Save()
@@ -221,6 +417,35 @@ namespace OfficeTabsAddin
                             }
                         }
                         key.SetValue("DocGroups", string.Join("\n", lines.ToArray()), RegistryValueKind.String);
+
+                        // v2.2 values.
+                        key.SetValue("DoubleClickClose", DoubleClickClose ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("MiddleClickClose", MiddleClickClose ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("DragTabs", DragTabs ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("BoldActiveTab", BoldActiveTab ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("ShowIconOnTab", ShowIconOnTab ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("AltNSelect", AltNSelect ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("CtrlQToggle", CtrlQToggle ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("CustomizeColors", CustomizeColors ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("LayoutMode", LayoutMode == TabLayoutMode.MultiLine ? "MultiLine" : "Compression", RegistryValueKind.String);
+                        key.SetValue("TabShape", Shape.ToString(), RegistryValueKind.String);
+                        key.SetValue("HideWhenSingleTab", HideWhenSingleTab ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("DoubleClickBarNew", DoubleClickBarNew ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("MaxTabWidthChars", MaxTabWidthChars, RegistryValueKind.DWord);
+                        key.SetValue("FixedTabWidth", FixedTabWidth, RegistryValueKind.DWord);
+                        key.SetValue("TabFontSize", TabFontSize, RegistryValueKind.DWord);
+                        key.SetValue("SelectedColorArgb", SelectedColorArgb, RegistryValueKind.DWord);
+                        key.SetValue("NormalColorArgb", NormalColorArgb, RegistryValueKind.DWord);
+                        key.SetValue("LockedDocs", string.Join("\n", new List<string>(LockedDocs).ToArray()), RegistryValueKind.String);
+                        key.SetValue("DetachedDocs", string.Join("\n", new List<string>(DetachedDocs).ToArray()), RegistryValueKind.String);
+
+                        var colorLines = new List<string>();
+                        foreach (KeyValuePair<string, int> pair in TabColors)
+                        {
+                            if (!string.IsNullOrEmpty(pair.Key) && pair.Value != 0)
+                                colorLines.Add(pair.Key + "\t" + pair.Value.ToString());
+                        }
+                        key.SetValue("TabColors", string.Join("\n", colorLines.ToArray()), RegistryValueKind.String);
                     }
                 }
             }

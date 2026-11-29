@@ -18,7 +18,10 @@
 // real document windows instead.
 
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 using Extensibility;
 using Microsoft.Win32;
@@ -64,6 +67,7 @@ namespace OfficeTabsAddin
             }
 
             _tabBar = new TabBarForm(_adapter, _settings);
+            _tabBar.FavoritesChanged += delegate { InvalidateRibbon(); };
             if (_settings.Visible)
             {
                 _tabBar.Show();
@@ -135,7 +139,24 @@ namespace OfficeTabsAddin
             "<button id=\"btnColorPurple\" label=\"Purple\" onAction=\"Ribbon_SetColor\" />" +
             "<button id=\"btnColorRed\" label=\"Red\" onAction=\"Ribbon_SetColor\" />" +
             "</menu>" +
+            "<menu id=\"mnuTabShape\" label=\"Tab Shape\">" +
+            "<toggleButton id=\"btnShape0\" label=\"Imitate Edge\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Shape\" />" +
+            "<toggleButton id=\"btnShape1\" label=\"Imitate Chrome\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Shape\" />" +
+            "<toggleButton id=\"btnShape2\" label=\"Right Angle\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Shape\" />" +
+            "<toggleButton id=\"btnShape3\" label=\"Left Rounded\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Shape\" />" +
+            "<toggleButton id=\"btnShape4\" label=\"Right Rounded\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Shape\" />" +
+            "</menu>" +
             "<button id=\"btnSettings\" label=\"Settings / About\" imageMso=\"FileProperties\" onAction=\"Ribbon_Settings\" />" +
+            "</group>" +
+            "<group id=\"OfficeTabsFavGroup\" label=\"Favorites\">" +
+            "<dynamicMenu id=\"mnuAddFavorites\" label=\"Add to Favorites\" size=\"large\" imageMso=\"Favorites\" getContent=\"Ribbon_FavAddContent\" />" +
+            "<dynamicMenu id=\"mnuMyHostFavorites\" label=\"My Favorites\" size=\"large\" getLabel=\"Ribbon_FavHostLabel\" getContent=\"Ribbon_FavHostContent\" />" +
+            "<dynamicMenu id=\"mnuMyOfficeFavorites\" label=\"My Office Favorites\" size=\"large\" getContent=\"Ribbon_FavOfficeContent\" />" +
+            "<menu id=\"mnuBackup\" label=\"Backup\">" +
+            "<button id=\"btnExportHostFav\" label=\"Export Host Favorites\" getLabel=\"Ribbon_FavExportHostLabel\" onAction=\"Ribbon_FavExportHost\" />" +
+            "<button id=\"btnExportOfficeFav\" label=\"Export Office Favorites\" onAction=\"Ribbon_FavExportOffice\" />" +
+            "<button id=\"btnImportFav\" label=\"Import Favorites\" onAction=\"Ribbon_FavImport\" />" +
+            "</menu>" +
             "</group>" +
             "</tab>" +
             "</tabs></ribbon></customUI>";
@@ -156,6 +177,11 @@ namespace OfficeTabsAddin
                 case "btnAboveRibbon": return _settings.Placement == BarPlacement.AboveRibbon;
                 case "btnWrapText": return _settings.WrapTabText;
                 case "btnReminder": return _settings.WarnOnCloseMultiple;
+                case "btnShape0": return _settings.Shape == TabShape.Edge;
+                case "btnShape1": return _settings.Shape == TabShape.Chrome;
+                case "btnShape2": return _settings.Shape == TabShape.RightAngle;
+                case "btnShape3": return _settings.Shape == TabShape.LeftRounded;
+                case "btnShape4": return _settings.Shape == TabShape.RightRounded;
                 default: return false;
             }
         }
@@ -268,6 +294,144 @@ namespace OfficeTabsAddin
             if (_tabBar != null) _tabBar.ApplySettings();
         }
 
+        public void Ribbon_Shape(IRibbonControl control, bool pressed)
+        {
+            if (_settings == null || !pressed) { InvalidateRibbon(); return; }
+            switch (control.Id)
+            {
+                case "btnShape1": _settings.Shape = TabShape.Chrome; break;
+                case "btnShape2": _settings.Shape = TabShape.RightAngle; break;
+                case "btnShape3": _settings.Shape = TabShape.LeftRounded; break;
+                case "btnShape4": _settings.Shape = TabShape.RightRounded; break;
+                default: _settings.Shape = TabShape.Edge; break;
+            }
+            _settings.Save();
+            if (_tabBar != null) _tabBar.ApplySettings();
+            InvalidateRibbon();
+        }
+
+        // ------------------------------------------------------------------
+        // v2.2 spec I: Favorites ribbon surface (dynamic menus).
+        // Group buttons carry index-encoded ids (favH_g{i}_<action> /
+        // favO_g{i}_<action>); the action handler resolves the index
+        // back to the group name in the store.
+        // ------------------------------------------------------------------
+
+        private string HostLabel()
+        {
+            return _adapter != null ? _adapter.HostDisplayName : "Host";
+        }
+
+        private static string XmlEscape(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            return text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;")
+                       .Replace("\"", "&quot;").Replace("'", "&apos;");
+        }
+
+        public string Ribbon_FavHostLabel(IRibbonControl control)
+        {
+            return "My " + HostLabel() + " Favorites";
+        }
+
+        public string Ribbon_FavExportHostLabel(IRibbonControl control)
+        {
+            return "Export " + HostLabel() + " Favorites";
+        }
+
+        public string Ribbon_FavAddContent(IRibbonControl control)
+        {
+            var sb = new StringBuilder();
+            sb.Append("<menu xmlns=\"http://schemas.microsoft.com/office/2006/01/customui\">");
+            sb.Append("<button id=\"favAddHost\" label=\"Add to ").Append(XmlEscape(HostLabel())).Append(" Favorites\" onAction=\"Ribbon_FavAdd\" />");
+            sb.Append("<button id=\"favAddHostAll\" label=\"Add All to ").Append(XmlEscape(HostLabel())).Append(" Favorites\" onAction=\"Ribbon_FavAdd\" />");
+            sb.Append("<button id=\"favAddOffice\" label=\"Add to Office Favorites\" onAction=\"Ribbon_FavAdd\" />");
+            sb.Append("<button id=\"favAddOfficeAll\" label=\"Add All to Office Favorites\" onAction=\"Ribbon_FavAdd\" />");
+            sb.Append("</menu>");
+            return sb.ToString();
+        }
+
+        public string Ribbon_FavHostContent(IRibbonControl control)
+        {
+            return _tabBar != null ? BuildFavGroupsMenuXml(_tabBar.HostScope, "favH") : BuildFavGroupsMenuXml(null, "favH");
+        }
+
+        public string Ribbon_FavOfficeContent(IRibbonControl control)
+        {
+            return BuildFavGroupsMenuXml(FavoritesStore.OfficeScope, "favO");
+        }
+
+        private string BuildFavGroupsMenuXml(string scope, string prefix)
+        {
+            var sb = new StringBuilder();
+            sb.Append("<menu xmlns=\"http://schemas.microsoft.com/office/2006/01/customui\">");
+            List<FavGroupData> groups = scope != null && _tabBar != null
+                ? FavoritesStore.GetGroups(_tabBar.Favorites, scope)
+                : new List<FavGroupData>();
+            if (groups.Count == 0)
+            {
+                sb.Append("<button id=\"").Append(prefix).Append("_none\" label=\"(No groups yet)\" enabled=\"false\" />");
+            }
+            for (int i = 0; i < groups.Count; i++)
+            {
+                string g = prefix + "_g" + i;
+                sb.Append("<menu id=\"").Append(g).Append("\" label=\"").Append(XmlEscape(groups[i].Name)).Append("\">");
+                sb.Append("<button id=\"").Append(g).Append("_add\" label=\"Add to this Group\" onAction=\"Ribbon_FavGroupAction\" />");
+                sb.Append("<button id=\"").Append(g).Append("_addAll\" label=\"Add All to this Group\" onAction=\"Ribbon_FavGroupAction\" />");
+                sb.Append("<button id=\"").Append(g).Append("_addFiles\" label=\"Add Files to this Group...\" onAction=\"Ribbon_FavGroupAction\" />");
+                sb.Append("<separator id=\"").Append(g).Append("_sep1\" />");
+                sb.Append("<button id=\"").Append(g).Append("_open\" label=\"Open this Group\" onAction=\"Ribbon_FavGroupAction\" />");
+                sb.Append("<button id=\"").Append(g).Append("_close\" label=\"Close this Group\" onAction=\"Ribbon_FavGroupAction\" />");
+                sb.Append("<button id=\"").Append(g).Append("_save\" label=\"Save this Group\" onAction=\"Ribbon_FavGroupAction\" />");
+                sb.Append("<separator id=\"").Append(g).Append("_sep2\" />");
+                sb.Append("<button id=\"").Append(g).Append("_organize\" label=\"Organize this Group\" onAction=\"Ribbon_FavGroupAction\" />");
+                sb.Append("</menu>");
+            }
+            sb.Append("</menu>");
+            return sb.ToString();
+        }
+
+        public void Ribbon_FavAdd(IRibbonControl control)
+        {
+            if (_tabBar == null) return;
+            switch (control.Id)
+            {
+                case "favAddHost": _tabBar.FavAddActive(_tabBar.HostScope, HostLabel()); break;
+                case "favAddHostAll": _tabBar.FavAddAll(_tabBar.HostScope, HostLabel()); break;
+                case "favAddOffice": _tabBar.FavAddActive(FavoritesStore.OfficeScope, "Office"); break;
+                case "favAddOfficeAll": _tabBar.FavAddAll(FavoritesStore.OfficeScope, "Office"); break;
+            }
+        }
+
+        public void Ribbon_FavGroupAction(IRibbonControl control)
+        {
+            if (_tabBar == null || control == null || string.IsNullOrEmpty(control.Id)) return;
+            // id shape: favH_g{index}_{action} / favO_g{index}_{action}
+            string[] parts = control.Id.Split('_');
+            if (parts.Length != 3) return;
+            string scope = parts[0] == "favO" ? FavoritesStore.OfficeScope : _tabBar.HostScope;
+            int index;
+            if (!parts[1].StartsWith("g") || !int.TryParse(parts[1].Substring(1), out index)) return;
+            List<FavGroupData> groups = FavoritesStore.GetGroups(_tabBar.Favorites, scope);
+            if (index < 0 || index >= groups.Count) return;
+            _tabBar.FavGroupAction(scope, groups[index].Name, parts[2]);
+        }
+
+        public void Ribbon_FavExportHost(IRibbonControl control)
+        {
+            if (_tabBar != null) _tabBar.FavExport(_tabBar.HostScope, HostLabel());
+        }
+
+        public void Ribbon_FavExportOffice(IRibbonControl control)
+        {
+            if (_tabBar != null) _tabBar.FavExport(FavoritesStore.OfficeScope, "Office");
+        }
+
+        public void Ribbon_FavImport(IRibbonControl control)
+        {
+            if (_tabBar != null) _tabBar.FavImport();
+        }
+
         private void InvalidateRibbon()
         {
             try { if (_ribbonUi != null) _ribbonUi.Invalidate(); }
@@ -363,6 +527,8 @@ namespace OfficeTabsAddin
         private const int VK_TAB = 0x09;
         private const int VK_CONTROL = 0x11;
         private const int VK_SHIFT = 0x10;
+        private const int VK_MENU = 0x12;
+        private const int VK_Q = 0x51;
 
         private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -378,6 +544,12 @@ namespace OfficeTabsAddin
 
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr GetModuleHandle(string lpModuleName);
@@ -399,19 +571,54 @@ namespace OfficeTabsAddin
             _hookProc = null;
         }
 
+        /// <summary>
+        /// The LL hook sees keystrokes for the WHOLE system; only react
+        /// when the foreground window belongs to this host process.
+        /// </summary>
+        private bool ForegroundIsHostProcess()
+        {
+            try
+            {
+                IntPtr foreground = GetForegroundWindow();
+                if (foreground == IntPtr.Zero) return false;
+                uint pid;
+                GetWindowThreadProcessId(foreground, out pid);
+                return pid != 0 && pid == (uint)Process.GetCurrentProcess().Id;
+            }
+            catch (Exception) { return false; }
+        }
+
         private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             try
             {
-                if (nCode >= 0 && (wParam.ToInt32() == WM_KEYDOWN || wParam.ToInt32() == WM_SYSKEYDOWN))
+                if (nCode >= 0 && (wParam.ToInt32() == WM_KEYDOWN || wParam.ToInt32() == WM_SYSKEYDOWN)
+                    && _tabBar != null && _settings != null && ForegroundIsHostProcess())
                 {
                     int vkCode = Marshal.ReadInt32(lParam);
                     bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-                    if (vkCode == VK_TAB && ctrlDown && _tabBar != null)
+                    bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+
+                    if (vkCode == VK_TAB && ctrlDown)
                     {
                         bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                         _tabBar.Cycle(!shiftDown);
                         return new IntPtr(1); // handled: swallow the keystroke
+                    }
+
+                    // v2.2: Ctrl+Q toggles the tab bar.
+                    if (vkCode == VK_Q && ctrlDown && !altDown && _settings.CtrlQToggle)
+                    {
+                        _tabBar.ToggleBarFromShortcut();
+                        InvalidateRibbon();
+                        return new IntPtr(1);
+                    }
+
+                    // v2.2: Alt+1..Alt+9 selects tab N.
+                    if (altDown && !ctrlDown && _settings.AltNSelect && vkCode >= 0x31 && vkCode <= 0x39)
+                    {
+                        _tabBar.SelectTabByIndex(vkCode - 0x31);
+                        return new IntPtr(1);
                     }
                 }
             }
