@@ -76,8 +76,11 @@ namespace OfficeTabsAddin
                         {
                             if (file.Scopes == null)
                                 file.Scopes = new Dictionary<string, List<FavGroupData>>(StringComparer.OrdinalIgnoreCase);
+                            var nullScopes = new List<string>();
                             foreach (var pair in file.Scopes)
-                                if (pair.Value == null) pair.Value = new List<FavGroupData>();
+                                if (pair.Value == null) nullScopes.Add(pair.Key);
+                            foreach (string scopeKey in nullScopes)
+                                file.Scopes[scopeKey] = new List<FavGroupData>();
                             return file;
                         }
                     }

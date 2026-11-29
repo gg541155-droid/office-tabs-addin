@@ -40,6 +40,7 @@
     <Reference Include="System.Drawing" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Runtime.Serialization" />
+    <Reference Include="System.Xml" />
     <Reference Include="Microsoft.CSharp" />
     <!-- IDTExtensibility2 is declared locally in Extensibility.cs (standard
          documented interop declarations), so there is no dependency on the
