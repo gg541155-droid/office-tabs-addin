@@ -53,6 +53,10 @@
     </Compile>
     <Compile Include="Connect.cs" />
     <Compile Include="Favorites.cs" />
+    <Compile Include="FavoritesManagerForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="HostEvents.cs" />
     <Compile Include="EmbeddedDock.cs" />
     <Compile Include="Extensibility.cs" />
     <Compile Include="RibbonExtensibility.cs" />

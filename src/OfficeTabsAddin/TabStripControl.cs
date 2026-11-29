@@ -37,6 +37,9 @@ namespace OfficeTabsAddin
         // v2.2 additions.
         public bool Locked { get; set; }         // locked tabs show a padlock and cannot be closed
         public int ColorOverrideArgb { get; set; } // per-tab colour override; 0 = automatic accent
+
+        // v2.3 additions.
+        public bool Pinned { get; set; }         // pinned tabs render compact (icon + x) at the bar start
     }
 
     public sealed class TabStripControl : Control
@@ -85,7 +88,7 @@ namespace OfficeTabsAddin
         /// <summary>Base colour for inactive tabs when the user customizes tab colours (Empty = per-tab accents).</summary>
         public Color NormalTabColor { get; set; }
 
-        private TabShape _shape = TabShape.Edge;
+        private TabShape _shape = TabShape.Rounded;
 
         /// <summary>Tab shape variant (v2.2): Edge / Chrome / RightAngle / LeftRounded / RightRounded.</summary>
         public TabShape Shape
@@ -132,6 +135,17 @@ namespace OfficeTabsAddin
         private const int CloseSize = 16;  // close "x" hit box
         private const int PlusWidth = 30;
 
+        /// <summary>
+        /// Horizontal advance correction between neighbouring tabs:
+        /// classic shapes overlap by 6 px (browser-style); the Rounded
+        /// shape (v2.3 default) instead leaves a 3 px GAP between tabs,
+        /// like the reference product's New-style bar.
+        /// </summary>
+        private int Overlap
+        {
+            get { return _shape == TabShape.Rounded ? -3 : 6; }
+        }
+
         private List<TabVisual> _tabs = new List<TabVisual>();
 
         // Layout results, rebuilt on every SetTabs / resize.
@@ -152,6 +166,58 @@ namespace OfficeTabsAddin
         private int _dragCurrentX;
         private bool _dragging;
 
+        // v2.3 switch animation: when the ACTIVE document changes, a
+        // highlight slides from the old tab's rect to the new one's over
+        // ~160 ms (ease-out cubic), driven by a WinForms timer owned by
+        // this control — no threads, and StopAnimation()/Dispose end it
+        // cleanly when the bar detaches or closes.
+        private Timer _animTimer;
+        private DateTime _animStartUtc;
+        private Rectangle _animFrom;
+        private Rectangle _animTo;
+        private bool _animating;
+        private string _lastActiveKey;
+        private string _lastKeysSignature = string.Empty;
+        private const int AnimDurationMs = 160;
+
+        // v2.3 lighter painting: constant pens created once and disposed
+        // with the control instead of being allocated on every Paint.
+        private readonly Pen _penBaseline = new Pen(Color.FromArgb(176, 176, 176));
+        private readonly Pen _penBorderActive = new Pen(Color.FromArgb(120, 120, 120));
+        private readonly Pen _penBorderInactive = new Pen(Color.FromArgb(178, 178, 178));
+        private readonly Pen _penClose = new Pen(Color.FromArgb(90, 90, 90), 1.4f);
+        private readonly Pen _penPlus = new Pen(Color.FromArgb(80, 80, 80), 1.8f);
+        private readonly Pen _penLock = new Pen(Color.FromArgb(90, 90, 90), 1.3f);
+        private readonly SolidBrush _brushLock = new SolidBrush(Color.FromArgb(90, 90, 90));
+
+        /// <summary>Stops the switch animation immediately (bar detach / hide / close).</summary>
+        public void StopAnimation()
+        {
+            _animating = false;
+            if (_animTimer != null)
+            {
+                _animTimer.Stop();
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                StopAnimation();
+                if (_animTimer != null) { _animTimer.Dispose(); _animTimer = null; }
+                _penBaseline.Dispose();
+                _penBorderActive.Dispose();
+                _penBorderInactive.Dispose();
+                _penClose.Dispose();
+                _penPlus.Dispose();
+                _penLock.Dispose();
+                _brushLock.Dispose();
+                if (_boldFont != null) { _boldFont.Dispose(); _boldFont = null; }
+            }
+            base.Dispose(disposing);
+        }
+
         public event Action<DocItem> TabActivated;
         public event Action<DocItem> TabCloseRequested;
         public event Action<DocItem> TabDoubleClicked;
@@ -165,8 +231,9 @@ namespace OfficeTabsAddin
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
                 | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            DoubleBuffered = true; // v2.3 lighter painting (same styles, stated explicitly)
             Height = StripHeight;
-            ColorCoding = true;
+            ColorCoding = false; // v2.3: opt-in; TabBarForm applies the saved setting right after
             WrapText = true;
             SelectedTabColor = Color.Empty;
             LayoutMode = TabLayoutMode.Compression;
@@ -234,9 +301,104 @@ namespace OfficeTabsAddin
 
         public void SetTabs(List<TabVisual> tabs)
         {
+            // Capture the outgoing active tab (key + rect) BEFORE the
+            // swap: the switch animation needs somewhere to slide FROM.
+            string prevActiveKey = _lastActiveKey;
+            Rectangle prevActiveRect = Rectangle.Empty;
+            if (prevActiveKey != null)
+            {
+                for (int i = 0; i < _tabs.Count && i < _tabRects.Count; i++)
+                {
+                    if (_tabs[i].Doc != null && string.Equals(_tabs[i].Doc.Key, prevActiveKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        prevActiveRect = _tabRects[i];
+                        break;
+                    }
+                }
+            }
+
             _tabs = tabs ?? new List<TabVisual>();
             BuildLayout();
-            Invalidate();
+
+            // New active tab + the ordered-key signature (for partial
+            // invalidation when ONLY the active tab changed).
+            string newActiveKey = null;
+            Rectangle newActiveRect = Rectangle.Empty;
+            var keyParts = new List<string>();
+            for (int i = 0; i < _tabs.Count; i++)
+            {
+                string key = _tabs[i].Doc != null ? _tabs[i].Doc.Key : string.Empty;
+                keyParts.Add(key);
+                if (_tabs[i].Doc != null && _tabs[i].Doc.IsActive && i < _tabRects.Count)
+                {
+                    newActiveKey = key;
+                    newActiveRect = _tabRects[i];
+                }
+            }
+            string keysSignature = string.Join(";", keyParts.ToArray());
+            bool sameTabSet = string.Equals(keysSignature, _lastKeysSignature, StringComparison.Ordinal);
+            _lastKeysSignature = keysSignature;
+            _lastActiveKey = newActiveKey;
+
+            bool activeChanged = prevActiveKey != null && newActiveKey != null
+                && !string.Equals(prevActiveKey, newActiveKey, StringComparison.OrdinalIgnoreCase);
+
+            if (activeChanged && !prevActiveRect.IsEmpty && !newActiveRect.IsEmpty && IsHandleCreated && Visible)
+            {
+                StartAnimation(prevActiveRect, newActiveRect);
+            }
+
+            if (sameTabSet && !_animating)
+            {
+                // v2.3 lighter painting: only the two affected tabs repaint.
+                if (!prevActiveRect.IsEmpty) Invalidate(prevActiveRect);
+                if (!newActiveRect.IsEmpty) Invalidate(newActiveRect);
+                if (prevActiveRect.IsEmpty && newActiveRect.IsEmpty) Invalidate();
+            }
+            else
+            {
+                Invalidate();
+            }
+        }
+
+        private void StartAnimation(Rectangle from, Rectangle to)
+        {
+            _animFrom = from;
+            _animTo = to;
+            _animStartUtc = DateTime.UtcNow;
+            _animating = true;
+            if (_animTimer == null)
+            {
+                _animTimer = new Timer();
+                _animTimer.Interval = 15;
+                _animTimer.Tick += OnAnimTick;
+            }
+            _animTimer.Start();
+            Invalidate(Rectangle.Union(from, to));
+        }
+
+        private void OnAnimTick(object sender, EventArgs e)
+        {
+            double t = (DateTime.UtcNow - _animStartUtc).TotalMilliseconds / AnimDurationMs;
+            if (t >= 1.0)
+            {
+                StopAnimation();
+                Invalidate(_animTo);
+                return;
+            }
+            Invalidate(Rectangle.Union(_animFrom, _animTo));
+        }
+
+        /// <summary>The interpolated highlight rect for the current animation frame (ease-out cubic).</summary>
+        private Rectangle AnimRect()
+        {
+            double t = (DateTime.UtcNow - _animStartUtc).TotalMilliseconds / AnimDurationMs;
+            if (t < 0) t = 0;
+            if (t > 1) t = 1;
+            double eased = 1.0 - Math.Pow(1.0 - t, 3.0);
+            int x = _animFrom.X + (int)((_animTo.X - _animFrom.X) * eased);
+            int w = _animFrom.Width + (int)((_animTo.Width - _animFrom.Width) * eased);
+            return new Rectangle(x, _animTo.Y, w, _animTo.Height);
         }
 
         // ------------------------------------------------------------------
@@ -279,7 +441,7 @@ namespace OfficeTabsAddin
                 labelWidths.Add(labelWidth);
                 int w = TabWidth(tab);
                 tabWidths.Add(w);
-                tabsTotal += w - 6; // tabs overlap slightly, browser-style
+                tabsTotal += w - Overlap; // tabs overlap slightly (or gap, for Rounded)
             }
 
             // Compression: shrink every tab proportionally so the single
@@ -294,7 +456,8 @@ namespace OfficeTabsAddin
                     {
                         for (int i = 0; i < tabWidths.Count; i++)
                         {
-                            tabWidths[i] = Math.Max(60, (int)((tabWidths[i] - 6) * factor) + 6);
+                            if (_tabs[i].Pinned) continue; // pinned tabs keep their fixed compact width
+                            tabWidths[i] = Math.Max(60, (int)((tabWidths[i] - Overlap) * factor) + Overlap);
                         }
                     }
                 }
@@ -326,7 +489,7 @@ namespace OfficeTabsAddin
                 _tabRects.Add(rect);
                 _regions.Add(new HitRegion { Bounds = rect, TabIndex = i, IsClose = false, IsPlus = false });
                 _regions.Add(new HitRegion { Bounds = CloseRect(rect), TabIndex = i, IsClose = true, IsPlus = false });
-                x += tabWidths[i] - 6;
+                x += tabWidths[i] - Overlap;
             }
 
             _regions.Add(new HitRegion
@@ -347,6 +510,8 @@ namespace OfficeTabsAddin
 
         private int TabWidth(TabVisual tab)
         {
+            // v2.3: pinned tabs are compact — icon + close box only.
+            if (tab.Pinned) return 44;
             if (FixedTabWidth > 0) return Math.Max(60, FixedTabWidth);
             string title = DisplayTitle(tab);
             Font measureFont = (BoldActive && tab.Doc != null && tab.Doc.IsActive) ? BoldVariant : Font;
@@ -374,10 +539,7 @@ namespace OfficeTabsAddin
             g.Clear(BackColor);
 
             // Baseline under the tabs.
-            using (var pen = new Pen(Color.FromArgb(176, 176, 176)))
-            {
-                g.DrawLine(pen, 0, Height - 1, Width, Height - 1);
-            }
+            g.DrawLine(_penBaseline, 0, Height - 1, Width, Height - 1);
 
             // Group label chips first (they sit behind the tab row baseline).
             foreach (HitRegion region in _regions)
@@ -405,6 +567,34 @@ namespace OfficeTabsAddin
             }
 
             DrawPlus(g);
+
+            // v2.3 switch animation: a translucent highlight + accent
+            // underline sliding from the old tab to the new one.
+            if (_animating)
+            {
+                Rectangle r = AnimRect();
+                Color accent = Color.FromArgb(95, 120, 150);
+                for (int i = 0; i < _tabs.Count; i++)
+                {
+                    if (_tabs[i].Doc != null && _tabs[i].Doc.IsActive)
+                    {
+                        accent = (_tabs[i].ColorOverrideArgb != 0 || ColorCoding)
+                            ? EffectiveAccent(_tabs[i]) : accent;
+                        break;
+                    }
+                }
+                using (var path = TabPath(r, true))
+                using (var fill = new SolidBrush(Color.FromArgb(60, accent)))
+                using (var outline = new Pen(Color.FromArgb(170, accent), 1.4f))
+                {
+                    g.FillPath(fill, path);
+                    g.DrawPath(outline, path);
+                }
+                using (var brush = new SolidBrush(accent))
+                {
+                    g.FillRectangle(brush, r.Left + 4, r.Bottom - 3, Math.Max(0, r.Width - 8), 3);
+                }
+            }
         }
 
         private void DrawGroupLabel(Graphics g, Rectangle rect, TabVisual tab)
@@ -430,70 +620,105 @@ namespace OfficeTabsAddin
 
             bool active = tab.Doc != null && tab.Doc.IsActive;
             Color accent = (active && SelectedTabColor != Color.Empty) ? SelectedTabColor : EffectiveAccent(tab);
+
+            // v2.3: accent-tinted fills only when colour is actually in
+            // play (color-coding on, a per-tab override, or a selected-
+            // tab preset). Otherwise tabs are NEUTRAL — flat muted grey
+            // inactive, near-white active — and the accent survives only
+            // as the underline strip + dot below.
             Color fill;
             if (active)
             {
-                fill = Tint(accent, 0.45);
-                fill = Color.FromArgb(Math.Min(255, fill.R + 10), fill.G, fill.B);
+                if (SelectedTabColor != Color.Empty)
+                {
+                    fill = Tint(SelectedTabColor, 0.45);
+                    fill = Color.FromArgb(Math.Min(255, fill.R + 10), fill.G, fill.B);
+                }
+                else if (ColorCoding || tab.ColorOverrideArgb != 0)
+                {
+                    fill = Tint(EffectiveAccent(tab), 0.45);
+                    fill = Color.FromArgb(Math.Min(255, fill.R + 10), fill.G, fill.B);
+                }
+                else if (NormalTabColor != Color.Empty)
+                {
+                    fill = Tint(NormalTabColor, 0.35);
+                }
+                else
+                {
+                    fill = Color.FromArgb(249, 249, 249);
+                }
             }
             else if (NormalTabColor != Color.Empty)
             {
                 fill = Tint(NormalTabColor, 0.78);
             }
-            else
+            else if (ColorCoding || tab.ColorOverrideArgb != 0)
             {
                 fill = Tint(EffectiveAccent(tab), 0.86);
+            }
+            else
+            {
+                fill = Color.FromArgb(224, 224, 224);
             }
 
             using (GraphicsPath path = TabPath(rect, active))
             using (var brush = new SolidBrush(fill))
-            using (var pen = new Pen(active ? Color.FromArgb(120, 120, 120) : Color.FromArgb(178, 178, 178)))
             {
                 g.FillPath(brush, path);
-                g.DrawPath(pen, path);
+                g.DrawPath(active ? _penBorderActive : _penBorderInactive, path);
             }
 
+            // Rounded shape + active tab: paint over the bottom border
+            // segment so the tab visually merges with the content area.
+            if (active && _shape == TabShape.Rounded)
+            {
+                using (var brush = new SolidBrush(fill))
+                {
+                    g.FillRectangle(brush, rect.Left + 5, rect.Bottom - 1, Math.Max(0, rect.Width - 10), 1);
+                }
+            }
+
+            int pad = _shape == TabShape.Rounded ? 9 : Slant;
+
             // Accent strip along the bottom of the tab + dot before the title.
-            Rectangle strip = new Rectangle(rect.Left + Slant / 2, rect.Bottom - 3, rect.Width - Slant, 3);
+            Rectangle strip = new Rectangle(rect.Left + pad / 2, rect.Bottom - 3, rect.Width - pad, 3);
             using (var brush = new SolidBrush(accent))
             {
                 g.FillRectangle(brush, strip);
                 if (ShowIcon)
                 {
-                    g.FillEllipse(brush, rect.Left + Slant + 2, rect.Top + (rect.Height - 8) / 2, 8, 8);
+                    g.FillEllipse(brush, rect.Left + pad + 2, rect.Top + (rect.Height - 8) / 2, 8, 8);
                 }
             }
 
             // Title (bold for the active tab when the option is on).
-            int textLeft = rect.Left + Slant + (ShowIcon ? 14 : 4);
-            int textWidth = rect.Width - Slant - CloseSize - 22 - (ShowIcon ? 0 : 10) - (tab.Locked ? 16 : 0);
-            Rectangle textRect = new Rectangle(textLeft, rect.Top, textWidth, rect.Height - 3);
-            TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
-            flags |= (Classic || !WrapText) ? TextFormatFlags.EndEllipsis : TextFormatFlags.WordBreak;
-            TextRenderer.DrawText(g, DisplayTitle(tab), (active && BoldActive) ? BoldVariant : Font, textRect,
-                Color.FromArgb(30, 30, 30), flags);
+            // Pinned tabs are icon-only — no title at all.
+            if (!tab.Pinned)
+            {
+                int textLeft = rect.Left + pad + (ShowIcon ? 14 : 4);
+                int textWidth = rect.Width - pad - CloseSize - 22 - (ShowIcon ? 0 : 10) - (tab.Locked ? 16 : 0);
+                Rectangle textRect = new Rectangle(textLeft, rect.Top, Math.Max(0, textWidth), rect.Height - 3);
+                TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
+                flags |= (Classic || !WrapText) ? TextFormatFlags.EndEllipsis : TextFormatFlags.WordBreak;
+                TextRenderer.DrawText(g, DisplayTitle(tab), (active && BoldActive) ? BoldVariant : Font, textRect,
+                    Color.FromArgb(30, 30, 30), flags);
+            }
 
-            // Padlock for locked tabs, just left of the close "x".
-            if (tab.Locked)
+            // Padlock for locked tabs, just left of the close "x"
+            // (skipped on pinned tabs — no room in 44 px).
+            if (tab.Locked && !tab.Pinned)
             {
                 int lockCx = rect.Right - CloseSize - 18;
                 int lockCy = rect.Top + rect.Height / 2;
-                using (var pen = new Pen(Color.FromArgb(90, 90, 90), 1.3f))
-                using (var brush = new SolidBrush(Color.FromArgb(90, 90, 90)))
-                {
-                    g.DrawArc(pen, lockCx - 3, lockCy - 7, 6, 7, 180, 180);
-                    g.FillRectangle(brush, lockCx - 5, lockCy - 1, 10, 8);
-                }
+                g.DrawArc(_penLock, lockCx - 3, lockCy - 7, 6, 7, 180, 180);
+                g.FillRectangle(_brushLock, lockCx - 5, lockCy - 1, 10, 8);
             }
 
             // Close "x".
             Rectangle close = CloseRect(rect);
-            using (var pen = new Pen(Color.FromArgb(90, 90, 90), 1.4f))
-            {
-                int pad = 4;
-                g.DrawLine(pen, close.Left + pad, close.Top + pad, close.Right - pad, close.Bottom - pad);
-                g.DrawLine(pen, close.Right - pad, close.Top + pad, close.Left + pad, close.Bottom - pad);
-            }
+            int cpad = 4;
+            g.DrawLine(_penClose, close.Left + cpad, close.Top + cpad, close.Right - cpad, close.Bottom - cpad);
+            g.DrawLine(_penClose, close.Right - cpad, close.Top + cpad, close.Left + cpad, close.Bottom - cpad);
         }
 
         private void DrawPlus(Graphics g)
@@ -502,13 +727,10 @@ namespace OfficeTabsAddin
             {
                 if (!region.IsPlus) continue;
                 Rectangle r = region.Bounds;
-                using (var pen = new Pen(Color.FromArgb(80, 80, 80), 1.8f))
-                {
-                    int cx = r.Left + r.Width / 2;
-                    int cy = r.Top + r.Height / 2;
-                    g.DrawLine(pen, cx - 6, cy, cx + 6, cy);
-                    g.DrawLine(pen, cx, cy - 6, cx, cy + 6);
-                }
+                int cx = r.Left + r.Width / 2;
+                int cy = r.Top + r.Height / 2;
+                g.DrawLine(_penPlus, cx - 6, cy, cx + 6, cy);
+                g.DrawLine(_penPlus, cx, cy - 6, cx, cy + 6);
             }
         }
 
@@ -556,6 +778,16 @@ namespace OfficeTabsAddin
                     path.AddArc(rect.Right - 12, bottom - 10, 12, 10, 0, 90);
                     path.AddLine(rect.Right - 6, bottom, rect.Left, bottom);
                     path.CloseFigure();
+                    break;
+
+                case TabShape.Rounded:
+                    // v2.3 default: rounded-corner rectangle (all four
+                    // corners radius 6), Edge-browser-like; tabs sit apart
+                    // with a small gap (see Overlap).
+                    using (GraphicsPath rounded = RoundedRect(new Rectangle(rect.Left, top, rect.Width, h), 6))
+                    {
+                        path.AddPath(rounded, false);
+                    }
                     break;
 
                 default: // TabShape.Edge — slanted trapezoid, slightly rounded top corners.

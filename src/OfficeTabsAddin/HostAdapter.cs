@@ -457,6 +457,21 @@ namespace OfficeTabsAddin
         }
 
         /// <summary>
+        /// Handle of one specific document's own top-level window
+        /// (v2.3: used to lock redraw on exactly the windows a tab
+        /// switch touches). Zero when it cannot be determined.
+        /// </summary>
+        public IntPtr GetDocumentWindowHandle(DocItem item)
+        {
+            if (item == null || item.ComObject == null) return IntPtr.Zero;
+            try
+            {
+                return TryHandleFromWindow(TryFirstWindow((dynamic)item.ComObject));
+            }
+            catch (Exception) { return IntPtr.Zero; }
+        }
+
+        /// <summary>
         /// Best-effort handle of the host's main window, used to dock the tab bar.
         /// Excel exposes Application.Hwnd; Word and PowerPoint expose it on the
         /// active window. Returns IntPtr.Zero when it cannot be determined.

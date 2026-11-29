@@ -11,11 +11,14 @@
 //   OnStartupComplete -> start the docking/refresh timer and the Ctrl+Tab hook
 //   OnBeginShutdown / OnDisconnection -> stop everything, release COM objects
 //
-// TODO (v2, intentionally deferred - see craft-study/STUDY.md):
-// True single-frame behaviour would re-parent each document window under
-// one frame window with SetParent/WS_CHILD. That is fragile across Office
-// versions, so v1 docks a tab strip on the host window and activates the
-// real document windows instead.
+// v2.3 notes:
+//   * The tab bar is EMBEDDED into the active document window below
+//     the ribbon (EmbeddedDock shifts the window's content children);
+//     single-window mode hides the other documents' windows.
+//   * The engine is EVENT-DRIVEN (HostEvents) with a slow watchdog
+//     timer; if event subscription fails entirely it falls back to the
+//     old 150 ms polling automatically.
+//   * The ribbon customUI is intentionally STATIC-only (see RibbonXml).
 
 using System;
 using System.Collections.Generic;
@@ -31,7 +34,18 @@ namespace OfficeTabsAddin
     [ComVisible(true)]
     [Guid("540D1B64-046E-41C5-84C0-A5F1D0A3DAFF")]
     [ProgId("OfficeTabsAddin.Connect")]
-    [ClassInterface(ClassInterfaceType.None)]
+    // v2.3 RIBBON FIX: this was ClassInterfaceType.None in v2.2. With
+    // None, the class exposes NO IDispatch members of its own, so when
+    // Office resolves the customUI callbacks (onLoad, onAction,
+    // getPressed, ...) BY NAME through IDispatch it cannot reach the
+    // public Ribbon_* methods — and Office silently discards the whole
+    // customUI (the tab bar kept working; only the ribbon tab vanished,
+    // exactly what the user saw live). AutoDispatch publishes the
+    // public methods on a dispatch class interface so name-based
+    // callback resolution works. IDTExtensibility2 and
+    // IRibbonExtensibility are still implemented as real interfaces and
+    // are reached by QueryInterface as before.
+    [ClassInterface(ClassInterfaceType.AutoDispatch)]
     public sealed class Connect : IDTExtensibility2, IRibbonExtensibility
     {
         private object _application;
@@ -42,6 +56,10 @@ namespace OfficeTabsAddin
         private int _tickCount;
         private IntPtr _lastDockHandle = IntPtr.Zero;
         private IRibbonUI _ribbonUi;
+
+        // v2.3 event-driven engine state.
+        private HostEventSink _events;
+        private bool _eventsActive;
 
         // Low-level keyboard hook state (for Ctrl+Tab / Ctrl+Shift+Tab).
         private IntPtr _hookHandle;
@@ -60,6 +78,7 @@ namespace OfficeTabsAddin
             _application = application;
             _settings = TabSettings.Load();
             _adapter = new HostAdapter(application);
+            RibbonLog.Write("OnConnection, host=" + _adapter.Kind);
 
             if (_adapter.Kind == HostKind.Unknown)
             {
@@ -76,6 +95,9 @@ namespace OfficeTabsAddin
 
         public void OnDisconnection(ext_DisconnectMode removeMode, ref Array custom)
         {
+            // A disconnect through any normal path counts as a clean end
+            // for the session-restore guard (a hard crash never gets here).
+            MarkSessionEndedCleanly();
             StopTimerAndHook();
 
             // Safety: never leave a document window hidden behind us.
@@ -111,11 +133,36 @@ namespace OfficeTabsAddin
 
         public string GetCustomUI(string RibbonID)
         {
-            return RibbonXml;
+            // v2.3 diagnostic + safety net: log every call (RibbonID per
+            // host: Microsoft.Excel.Workbook, Microsoft.Word.Document,
+            // Microsoft.PowerPoint.Presentation) and NEVER throw — the
+            // same static XML is returned for every host.
+            RibbonLog.Write("GetCustomUI called, RibbonID=" + (RibbonID ?? "(null)"));
+            try
+            {
+                return RibbonXml;
+            }
+            catch (Exception ex)
+            {
+                RibbonLog.Write("GetCustomUI failed: " + ex.GetType().Name + ": " + ex.Message);
+                return "<customUI xmlns=\"http://schemas.microsoft.com/office/2009/07/customui\"/>";
+            }
         }
 
+        // v2.3: MINIMAL, STATIC-ONLY customUI on the 2009/07 namespace.
+        // A single invalid control or callback signature makes Office
+        // silently drop the WHOLE customUI, so this XML uses only the
+        // most textbook shapes: buttons and toggleButtons with the three
+        // canonical callback signatures — onAction(IRibbonControl),
+        // onAction(IRibbonControl, bool), getPressed(IRibbonControl).
+        // Deliberately REMOVED versus v2.2 (function preserved elsewhere):
+        //   * Tab Width editBox (getText/onChange) — the same setting
+        //     lives in Options → "Max tab width (px cap)".
+        //   * Favorites dynamicMenus (getContent/getLabel) — replaced by
+        //     static Add buttons below + "Manage Favorites…" opening
+        //     FavoritesManagerForm for group open/close/save/organize.
         private const string RibbonXml =
-            "<customUI xmlns=\"http://schemas.microsoft.com/office/2006/01/customui\" onLoad=\"Ribbon_OnLoad\">" +
+            "<customUI xmlns=\"http://schemas.microsoft.com/office/2009/07/customui\" onLoad=\"Ribbon_OnLoad\">" +
             "<ribbon><tabs>" +
             "<tab id=\"OfficeTabsTab\" label=\"Office Tabs\" insertAfterMso=\"TabHome\">" +
             "<group id=\"OfficeTabsBarGroup\" label=\"Tab Bar\">" +
@@ -130,7 +177,6 @@ namespace OfficeTabsAddin
             "<toggleButton id=\"btnAboveRibbon\" label=\"Bar Above Ribbon\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Placement\" />" +
             "<toggleButton id=\"btnWrapText\" label=\"Wrap Tab Text\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_WrapText\" />" +
             "<toggleButton id=\"btnReminder\" label=\"Close Windows Reminder\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Reminder\" />" +
-            "<editBox id=\"edtTabWidth\" label=\"Tab Width\" getText=\"Ribbon_GetTabWidth\" onChange=\"Ribbon_TabWidthChanged\" />" +
             "<menu id=\"mnuTabColor\" label=\"Selected Tab Color\">" +
             "<button id=\"btnColorDefault\" label=\"Default\" onAction=\"Ribbon_SetColor\" />" +
             "<button id=\"btnColorBlue\" label=\"Blue\" onAction=\"Ribbon_SetColor\" />" +
@@ -140,7 +186,8 @@ namespace OfficeTabsAddin
             "<button id=\"btnColorRed\" label=\"Red\" onAction=\"Ribbon_SetColor\" />" +
             "</menu>" +
             "<menu id=\"mnuTabShape\" label=\"Tab Shape\">" +
-            "<toggleButton id=\"btnShape0\" label=\"Imitate Edge\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Shape\" />" +
+            "<toggleButton id=\"btnShape5\" label=\"Edge (Rounded)\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Shape\" />" +
+            "<toggleButton id=\"btnShape0\" label=\"Slanted Edge\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Shape\" />" +
             "<toggleButton id=\"btnShape1\" label=\"Imitate Chrome\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Shape\" />" +
             "<toggleButton id=\"btnShape2\" label=\"Right Angle\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Shape\" />" +
             "<toggleButton id=\"btnShape3\" label=\"Left Rounded\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Shape\" />" +
@@ -149,11 +196,15 @@ namespace OfficeTabsAddin
             "<button id=\"btnSettings\" label=\"Settings / About\" imageMso=\"FileProperties\" onAction=\"Ribbon_Settings\" />" +
             "</group>" +
             "<group id=\"OfficeTabsFavGroup\" label=\"Favorites\">" +
-            "<dynamicMenu id=\"mnuAddFavorites\" label=\"Add to Favorites\" size=\"large\" imageMso=\"Favorites\" getContent=\"Ribbon_FavAddContent\" />" +
-            "<dynamicMenu id=\"mnuMyHostFavorites\" label=\"My Favorites\" size=\"large\" getLabel=\"Ribbon_FavHostLabel\" getContent=\"Ribbon_FavHostContent\" />" +
-            "<dynamicMenu id=\"mnuMyOfficeFavorites\" label=\"My Office Favorites\" size=\"large\" getContent=\"Ribbon_FavOfficeContent\" />" +
+            "<menu id=\"mnuAddFavorites\" label=\"Add to Favorites\" size=\"large\" imageMso=\"Favorites\">" +
+            "<button id=\"btnFavAddHost\" label=\"Add Active (This App)\" onAction=\"Ribbon_FavAddStatic\" />" +
+            "<button id=\"btnFavAddHostAll\" label=\"Add All (This App)\" onAction=\"Ribbon_FavAddStatic\" />" +
+            "<button id=\"btnFavAddOffice\" label=\"Add Active (Office)\" onAction=\"Ribbon_FavAddStatic\" />" +
+            "<button id=\"btnFavAddOfficeAll\" label=\"Add All (Office)\" onAction=\"Ribbon_FavAddStatic\" />" +
+            "</menu>" +
+            "<button id=\"btnFavManage\" label=\"Manage Favorites…\" size=\"large\" onAction=\"Ribbon_FavManage\" />" +
             "<menu id=\"mnuBackup\" label=\"Backup\">" +
-            "<button id=\"btnExportHostFav\" label=\"Export Host Favorites\" getLabel=\"Ribbon_FavExportHostLabel\" onAction=\"Ribbon_FavExportHost\" />" +
+            "<button id=\"btnExportHostFav\" label=\"Export This App's Favorites\" onAction=\"Ribbon_FavExportHost\" />" +
             "<button id=\"btnExportOfficeFav\" label=\"Export Office Favorites\" onAction=\"Ribbon_FavExportOffice\" />" +
             "<button id=\"btnImportFav\" label=\"Import Favorites\" onAction=\"Ribbon_FavImport\" />" +
             "</menu>" +
@@ -164,6 +215,7 @@ namespace OfficeTabsAddin
         public void Ribbon_OnLoad(IRibbonUI ribbonUi)
         {
             _ribbonUi = ribbonUi;
+            RibbonLog.Write("Ribbon_OnLoad");
         }
 
         public bool Ribbon_GetPressed(IRibbonControl control)
@@ -178,6 +230,7 @@ namespace OfficeTabsAddin
                 case "btnWrapText": return _settings.WrapTabText;
                 case "btnReminder": return _settings.WarnOnCloseMultiple;
                 case "btnShape0": return _settings.Shape == TabShape.Edge;
+                case "btnShape5": return _settings.Shape == TabShape.Rounded;
                 case "btnShape1": return _settings.Shape == TabShape.Chrome;
                 case "btnShape2": return _settings.Shape == TabShape.RightAngle;
                 case "btnShape3": return _settings.Shape == TabShape.LeftRounded;
@@ -258,25 +311,8 @@ namespace OfficeTabsAddin
             _settings.Save();
         }
 
-        public string Ribbon_GetTabWidth(IRibbonControl control)
-        {
-            return _settings != null ? _settings.MaxTabWidth.ToString() : "250";
-        }
-
-        public void Ribbon_TabWidthChanged(IRibbonControl control, string text)
-        {
-            if (_settings == null) return;
-            int width;
-            if (int.TryParse(text, out width))
-            {
-                if (width < 84) width = 84;
-                if (width > 500) width = 500;
-                _settings.MaxTabWidth = width;
-                _settings.Save();
-                if (_tabBar != null) _tabBar.ApplySettings();
-            }
-            InvalidateRibbon();
-        }
+        // v2.3: the Tab Width editBox callbacks were removed with the
+        // editBox itself (see RibbonXml) — the setting lives in Options.
 
         public void Ribbon_SetColor(IRibbonControl control)
         {
@@ -299,6 +335,7 @@ namespace OfficeTabsAddin
             if (_settings == null || !pressed) { InvalidateRibbon(); return; }
             switch (control.Id)
             {
+                case "btnShape5": _settings.Shape = TabShape.Rounded; break;
                 case "btnShape1": _settings.Shape = TabShape.Chrome; break;
                 case "btnShape2": _settings.Shape = TabShape.RightAngle; break;
                 case "btnShape3": _settings.Shape = TabShape.LeftRounded; break;
@@ -311,10 +348,12 @@ namespace OfficeTabsAddin
         }
 
         // ------------------------------------------------------------------
-        // v2.2 spec I: Favorites ribbon surface (dynamic menus).
-        // Group buttons carry index-encoded ids (favH_g{i}_<action> /
-        // favO_g{i}_<action>); the action handler resolves the index
-        // back to the group name in the store.
+        // Favorites ribbon surface. v2.2 used dynamicMenu getContent
+        // callbacks (and one schema-invalid enabled="false" attribute
+        // in the generated XML); v2.3 is static-only: four plain Add
+        // buttons, a Manage button opening FavoritesManagerForm (group
+        // open/close/save/add-files/organize/new/delete live there),
+        // and the Backup menu. All callbacks are plain onAction.
         // ------------------------------------------------------------------
 
         private string HostLabel()
@@ -322,99 +361,21 @@ namespace OfficeTabsAddin
             return _adapter != null ? _adapter.HostDisplayName : "Host";
         }
 
-        private static string XmlEscape(string text)
-        {
-            if (string.IsNullOrEmpty(text)) return string.Empty;
-            return text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;")
-                       .Replace("\"", "&quot;").Replace("'", "&apos;");
-        }
-
-        public string Ribbon_FavHostLabel(IRibbonControl control)
-        {
-            return "My " + HostLabel() + " Favorites";
-        }
-
-        public string Ribbon_FavExportHostLabel(IRibbonControl control)
-        {
-            return "Export " + HostLabel() + " Favorites";
-        }
-
-        public string Ribbon_FavAddContent(IRibbonControl control)
-        {
-            var sb = new StringBuilder();
-            sb.Append("<menu xmlns=\"http://schemas.microsoft.com/office/2006/01/customui\">");
-            sb.Append("<button id=\"favAddHost\" label=\"Add to ").Append(XmlEscape(HostLabel())).Append(" Favorites\" onAction=\"Ribbon_FavAdd\" />");
-            sb.Append("<button id=\"favAddHostAll\" label=\"Add All to ").Append(XmlEscape(HostLabel())).Append(" Favorites\" onAction=\"Ribbon_FavAdd\" />");
-            sb.Append("<button id=\"favAddOffice\" label=\"Add to Office Favorites\" onAction=\"Ribbon_FavAdd\" />");
-            sb.Append("<button id=\"favAddOfficeAll\" label=\"Add All to Office Favorites\" onAction=\"Ribbon_FavAdd\" />");
-            sb.Append("</menu>");
-            return sb.ToString();
-        }
-
-        public string Ribbon_FavHostContent(IRibbonControl control)
-        {
-            return _tabBar != null ? BuildFavGroupsMenuXml(_tabBar.HostScope, "favH") : BuildFavGroupsMenuXml(null, "favH");
-        }
-
-        public string Ribbon_FavOfficeContent(IRibbonControl control)
-        {
-            return BuildFavGroupsMenuXml(FavoritesStore.OfficeScope, "favO");
-        }
-
-        private string BuildFavGroupsMenuXml(string scope, string prefix)
-        {
-            var sb = new StringBuilder();
-            sb.Append("<menu xmlns=\"http://schemas.microsoft.com/office/2006/01/customui\">");
-            List<FavGroupData> groups = scope != null && _tabBar != null
-                ? FavoritesStore.GetGroups(_tabBar.Favorites, scope)
-                : new List<FavGroupData>();
-            if (groups.Count == 0)
-            {
-                sb.Append("<button id=\"").Append(prefix).Append("_none\" label=\"(No groups yet)\" enabled=\"false\" />");
-            }
-            for (int i = 0; i < groups.Count; i++)
-            {
-                string g = prefix + "_g" + i;
-                sb.Append("<menu id=\"").Append(g).Append("\" label=\"").Append(XmlEscape(groups[i].Name)).Append("\">");
-                sb.Append("<button id=\"").Append(g).Append("_add\" label=\"Add to this Group\" onAction=\"Ribbon_FavGroupAction\" />");
-                sb.Append("<button id=\"").Append(g).Append("_addAll\" label=\"Add All to this Group\" onAction=\"Ribbon_FavGroupAction\" />");
-                sb.Append("<button id=\"").Append(g).Append("_addFiles\" label=\"Add Files to this Group...\" onAction=\"Ribbon_FavGroupAction\" />");
-                sb.Append("<separator id=\"").Append(g).Append("_sep1\" />");
-                sb.Append("<button id=\"").Append(g).Append("_open\" label=\"Open this Group\" onAction=\"Ribbon_FavGroupAction\" />");
-                sb.Append("<button id=\"").Append(g).Append("_close\" label=\"Close this Group\" onAction=\"Ribbon_FavGroupAction\" />");
-                sb.Append("<button id=\"").Append(g).Append("_save\" label=\"Save this Group\" onAction=\"Ribbon_FavGroupAction\" />");
-                sb.Append("<separator id=\"").Append(g).Append("_sep2\" />");
-                sb.Append("<button id=\"").Append(g).Append("_organize\" label=\"Organize this Group\" onAction=\"Ribbon_FavGroupAction\" />");
-                sb.Append("</menu>");
-            }
-            sb.Append("</menu>");
-            return sb.ToString();
-        }
-
-        public void Ribbon_FavAdd(IRibbonControl control)
+        public void Ribbon_FavAddStatic(IRibbonControl control)
         {
             if (_tabBar == null) return;
             switch (control.Id)
             {
-                case "favAddHost": _tabBar.FavAddActive(_tabBar.HostScope, HostLabel()); break;
-                case "favAddHostAll": _tabBar.FavAddAll(_tabBar.HostScope, HostLabel()); break;
-                case "favAddOffice": _tabBar.FavAddActive(FavoritesStore.OfficeScope, "Office"); break;
-                case "favAddOfficeAll": _tabBar.FavAddAll(FavoritesStore.OfficeScope, "Office"); break;
+                case "btnFavAddHost": _tabBar.FavAddActive(_tabBar.HostScope, HostLabel()); break;
+                case "btnFavAddHostAll": _tabBar.FavAddAll(_tabBar.HostScope, HostLabel()); break;
+                case "btnFavAddOffice": _tabBar.FavAddActive(FavoritesStore.OfficeScope, "Office"); break;
+                case "btnFavAddOfficeAll": _tabBar.FavAddAll(FavoritesStore.OfficeScope, "Office"); break;
             }
         }
 
-        public void Ribbon_FavGroupAction(IRibbonControl control)
+        public void Ribbon_FavManage(IRibbonControl control)
         {
-            if (_tabBar == null || control == null || string.IsNullOrEmpty(control.Id)) return;
-            // id shape: favH_g{index}_{action} / favO_g{index}_{action}
-            string[] parts = control.Id.Split('_');
-            if (parts.Length != 3) return;
-            string scope = parts[0] == "favO" ? FavoritesStore.OfficeScope : _tabBar.HostScope;
-            int index;
-            if (!parts[1].StartsWith("g") || !int.TryParse(parts[1].Substring(1), out index)) return;
-            List<FavGroupData> groups = FavoritesStore.GetGroups(_tabBar.Favorites, scope);
-            if (index < 0 || index >= groups.Count) return;
-            _tabBar.FavGroupAction(scope, groups[index].Name, parts[2]);
+            if (_tabBar != null) _tabBar.ShowFavoritesManager();
         }
 
         public void Ribbon_FavExportHost(IRibbonControl control)
@@ -447,16 +408,88 @@ namespace OfficeTabsAddin
             // everything first so no window stays orphaned.
             try { _adapter.UnhideAll(); } catch (Exception) { /* best effort */ }
 
+            // v2.3: session restore (opt-in, default OFF) — reopen the
+            // files that were open at the last CLEAN shutdown.
+            TrySessionRestore();
+
+            // v2.3 EVENT-DRIVEN ENGINE: subscribe to the host's own
+            // Application events; every event runs one Pulse (refresh +
+            // re-dock). The timer is demoted to a 1500 ms watchdog that
+            // only repairs what an event might have missed (its refresh
+            // is signature-checked, so an idle watchdog costs ~nothing).
+            // If NO subscription sticks, fall back AUTOMATICALLY to the
+            // v2.2 polling cadence (150 ms) — the add-in is never dead.
+            _eventsActive = false;
+            try
+            {
+                _events = new HostEventSink(_application, _adapter.Kind, OnHostEvent);
+                _eventsActive = _events.Subscribe() > 0;
+                RibbonLog.Write("Event engine: " + (_eventsActive
+                    ? "subscribed (" + _events.SubscribedCount + " events, " + _adapter.Kind + ")"
+                    : "no subscriptions — polling fallback"));
+            }
+            catch (Exception ex)
+            {
+                _eventsActive = false;
+                RibbonLog.Write("Event engine failed, polling fallback: " + ex.GetType().Name);
+            }
+
             _timer = new Timer();
-            _timer.Interval = 150; // polling interval for docking (documented trade-off)
+            _timer.Interval = _eventsActive ? 1500 : 150;
             _timer.Tick += OnTimerTick;
             _timer.Start();
 
             InstallKeyboardHook();
         }
 
+        /// <summary>
+        /// v2.3 session restore. Runs only when the user enabled
+        /// "Restore open files on startup" AND the previous session
+        /// ended cleanly. The clean flag is consumed BEFORE opening
+        /// anything, so a crash during restore can never loop.
+        /// </summary>
+        private void TrySessionRestore()
+        {
+            try
+            {
+                if (_settings == null || _adapter == null) return;
+                bool restore = _settings.RestoreOnStartup;
+                bool clean = _settings.SessionEndedCleanly;
+                var paths = new List<string>(_settings.OpenDocPaths);
+
+                if (_settings.SessionEndedCleanly)
+                {
+                    _settings.SessionEndedCleanly = false;
+                    _settings.Save();
+                }
+
+                if (!restore || !clean || paths.Count == 0) return;
+                var existing = new List<string>();
+                foreach (string path in paths)
+                {
+                    if (System.IO.File.Exists(path)) existing.Add(path);
+                }
+                if (existing.Count > 0) _adapter.OpenFiles(existing);
+            }
+            catch (Exception) { /* Restore is strictly best-effort. */ }
+        }
+
+        private void MarkSessionEndedCleanly()
+        {
+            try
+            {
+                if (_settings != null)
+                {
+                    _settings.SessionEndedCleanly = true;
+                    _settings.Save();
+                }
+            }
+            catch (Exception) { /* shutting down anyway */ }
+        }
+
         public void OnBeginShutdown(ref Array custom)
         {
+            MarkSessionEndedCleanly();
             StopTimerAndHook();
 
             // Safety: restore visibility of all document windows before
@@ -465,22 +498,31 @@ namespace OfficeTabsAddin
         }
 
         // ------------------------------------------------------------------
-        // Timer: dock the strip to the host window, refresh tabs periodically
+        // Pulse: one dock + refresh cycle. Driven by host events in
+        // event mode, by the watchdog timer (1500 ms) as a safety net,
+        // or by 150 ms polling when event subscription failed entirely.
         // ------------------------------------------------------------------
 
+        private void OnHostEvent()
+        {
+            Pulse();
+        }
+
         private void OnTimerTick(object sender, EventArgs e)
+        {
+            Pulse();
+        }
+
+        private void Pulse()
         {
             if (_tabBar == null || _adapter == null) return;
             try
             {
                 _tickCount++;
 
-                // v1.1: dock to the ACTIVE document's own window (SDI hosts
+                // Dock to the ACTIVE document's own window (SDI hosts
                 // give every workbook/document its own top-level window);
-                // Application.Hwnd is only a fallback. Tab clicks call
-                // Activate() on another document, so the very next tick
-                // re-docks to the newly active window via this same path —
-                // RefreshTabs/Cycle go through Activate() too.
+                // Application.Hwnd is only a fallback.
                 IntPtr handle = _adapter.GetActiveDocumentWindowHandle();
                 if (handle == IntPtr.Zero) handle = _adapter.GetHostWindowHandle();
                 _tabBar.DockToHost(handle);
@@ -488,10 +530,11 @@ namespace OfficeTabsAddin
                 bool windowChanged = handle != IntPtr.Zero && handle != _lastDockHandle;
                 if (handle != IntPtr.Zero) _lastDockHandle = handle;
 
-                // Refresh the document list roughly every 750 ms (5 ticks),
-                // plus immediately when the active window changed, plus the
-                // signature check inside RefreshTabs keeps it cheap.
-                if (_tickCount % 5 == 0 || windowChanged)
+                // Event mode + watchdog: refresh every pulse (the
+                // signature check inside RefreshTabs makes an unchanged
+                // refresh nearly free). Polling fallback keeps the v2.2
+                // cadence: every 5th tick, or on window change.
+                if (_eventsActive || _tickCount % 5 == 0 || windowChanged)
                 {
                     _tabBar.RefreshTabs(false);
                 }
@@ -504,6 +547,13 @@ namespace OfficeTabsAddin
 
         private void StopTimerAndHook()
         {
+            if (_events != null)
+            {
+                try { _events.Unsubscribe(); } catch (Exception) { /* host is going away */ }
+                _events = null;
+            }
+            _eventsActive = false;
+
             if (_timer != null)
             {
                 _timer.Stop();
@@ -529,6 +579,7 @@ namespace OfficeTabsAddin
         private const int VK_SHIFT = 0x10;
         private const int VK_MENU = 0x12;
         private const int VK_Q = 0x51;
+        private const int VK_T = 0x54;
 
         private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -606,6 +657,14 @@ namespace OfficeTabsAddin
                         return new IntPtr(1); // handled: swallow the keystroke
                     }
 
+                    // v2.3: Ctrl+Shift+T reopens the most recently closed tab.
+                    if (vkCode == VK_T && ctrlDown && !altDown
+                        && (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)
+                    {
+                        _tabBar.ReopenLastClosed();
+                        return new IntPtr(1);
+                    }
+
                     // v2.2: Ctrl+Q toggles the tab bar.
                     if (vkCode == VK_Q && ctrlDown && !altDown && _settings.CtrlQToggle)
                     {
@@ -678,6 +737,33 @@ namespace OfficeTabsAddin
             catch (Exception)
             {
                 // Uninstall.ps1 performs the same cleanup as a fallback.
+            }
+        }
+    }
+
+    /// <summary>
+    /// v2.3 diagnostic: appends one timestamped line per ribbon/engine
+    /// lifecycle event to %AppData%\OfficeTabsAddin\ribbon.log, so a
+    /// failed customUI load can be told apart from "GetCustomUI was
+    /// never called at all" on the next live test.
+    /// </summary>
+    internal static class RibbonLog
+    {
+        public static void Write(string message)
+        {
+            try
+            {
+                string dir = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "OfficeTabsAddin");
+                System.IO.Directory.CreateDirectory(dir);
+                System.IO.File.AppendAllText(
+                    System.IO.Path.Combine(dir, "ribbon.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + message + Environment.NewLine);
+            }
+            catch (Exception)
+            {
+                // Diagnostics must never break the add-in.
             }
         }
     }

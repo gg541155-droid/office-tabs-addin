@@ -40,11 +40,14 @@ namespace OfficeTabsAddin
     /// <summary>v2.2: tab SHAPE variants (the reference product's ribbon Style dropdown), separate from New/Classic.</summary>
     public enum TabShape
     {
-        Edge = 0,        // slanted trapezoid ("Imitate Edge") — the v2 look
+        Edge = 0,        // slanted trapezoid — the v2 look
         Chrome = 1,      // rounded-top tab ("Imitate Chrome")
         RightAngle = 2,  // plain rectangle
         LeftRounded = 3, // rounded corners on the left side
-        RightRounded = 4 // rounded corners on the right side
+        RightRounded = 4, // rounded corners on the right side
+        Rounded = 5      // v2.3: rounded-corner rectangle with a small gap between
+                         // tabs — the reference product's New-style "Imitate Edge"
+                         // look (Edge-browser-like). The default from v2.3 on.
     }
 
     public sealed class TabSettings
@@ -107,6 +110,26 @@ namespace OfficeTabsAddin
         /// <summary>v2.2: detached documents (full paths) whose windows stay separate (never hidden).</summary>
         public HashSet<string> DetachedDocs { get; private set; }
 
+        // v2.3 additions.
+        /// <summary>v2.3: pinned documents (full paths). Pinned tabs render compact at the start of the bar.</summary>
+        public HashSet<string> PinnedDocs { get; private set; }
+
+        /// <summary>v2.3: recently closed document paths, most recent first (cap 15). Ctrl+Shift+T reopens the top.</summary>
+        public List<string> ClosedDocs { get; private set; }
+
+        /// <summary>v2.3: paths open at the last refresh — the session-restore source list.</summary>
+        public List<string> OpenDocPaths { get; set; }
+
+        /// <summary>v2.3: "Restore open files on startup" option (default OFF).</summary>
+        public bool RestoreOnStartup { get; set; }
+
+        /// <summary>
+        /// v2.3 internal: true when the previous session ended through a
+        /// clean shutdown path (set on shutdown, cleared as soon as a
+        /// restore has run) — the crash-loop guard for session restore.
+        /// </summary>
+        public bool SessionEndedCleanly { get; set; }
+
         /// <summary>
         /// v2 document groups: document key (full path) -> group name.
         /// Persisted in the registry as one multi-line string
@@ -121,7 +144,10 @@ namespace OfficeTabsAddin
             Style = TabStyle.New;
             Placement = BarPlacement.BelowRibbon;
             MaxTabWidth = 250;
-            ColorCoding = true;
+            // v2.3: automatic per-file color-coding is OPT-IN — default
+            // OFF for new installs (neutral tabs). A saved value, when
+            // present, is respected (see Load).
+            ColorCoding = false;
             GroupingEnabled = true;
             SingleWindow = true;
             WarnOnCloseMultiple = true;
@@ -147,9 +173,46 @@ namespace OfficeTabsAddin
             TabColors = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             DetachedDocs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            Shape = TabShape.Edge;
+            // v2.3: the reference product's New-style rounded-rectangle
+            // tab is the default shape; the v2 trapezoid stays selectable.
+            Shape = TabShape.Rounded;
             HideWhenSingleTab = false;
             DoubleClickBarNew = true;
+
+            PinnedDocs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            ClosedDocs = new List<string>();
+            OpenDocPaths = new List<string>();
+            RestoreOnStartup = false;
+            SessionEndedCleanly = false;
+        }
+
+        public bool IsPinned(string docKey)
+        {
+            return !string.IsNullOrEmpty(docKey) && PinnedDocs.Contains(docKey);
+        }
+
+        public void SetPinned(string docKey, bool pinned)
+        {
+            if (string.IsNullOrEmpty(docKey)) return;
+            if (pinned) PinnedDocs.Add(docKey); else PinnedDocs.Remove(docKey);
+        }
+
+        /// <summary>Pushes a closed document path onto the recently-closed stack (most recent first, cap 15, deduped).</summary>
+        public void PushClosed(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            ClosedDocs.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+            ClosedDocs.Insert(0, path);
+            while (ClosedDocs.Count > 15) ClosedDocs.RemoveAt(ClosedDocs.Count - 1);
+        }
+
+        /// <summary>Removes and returns the most recently closed path, or null when the stack is empty.</summary>
+        public string PopClosed()
+        {
+            if (ClosedDocs.Count == 0) return null;
+            string top = ClosedDocs[0];
+            ClosedDocs.RemoveAt(0);
+            return top;
         }
 
         public bool IsLocked(string docKey)
@@ -197,6 +260,7 @@ namespace OfficeTabsAddin
             if (TabColors.TryGetValue(oldKey, out argb)) { TabColors.Remove(oldKey); TabColors[newKey] = argb; }
             if (LockedDocs.Remove(oldKey)) LockedDocs.Add(newKey);
             if (DetachedDocs.Remove(oldKey)) DetachedDocs.Add(newKey);
+            if (PinnedDocs.Remove(oldKey)) PinnedDocs.Add(newKey);
         }
 
         /// <summary>Returns the group name for a document key, or "" when ungrouped.</summary>
@@ -327,6 +391,19 @@ namespace OfficeTabsAddin
                             TabShape parsedShape;
                             if (Enum.TryParse(Convert.ToString(shape), true, out parsedShape))
                                 settings.Shape = parsedShape;
+
+                            // v2.3 one-time migration: "Edge" (the slanted
+                            // trapezoid) was the v2.2 DEFAULT, and Save()
+                            // persisted it even when the user never chose a
+                            // shape — so a saved "Edge" most plausibly
+                            // means "never chose". Migrate exactly that
+                            // value to the new Rounded default once; any
+                            // other explicitly picked shape is respected.
+                            if (key.GetValue("ShapeMigratedV23") == null
+                                && settings.Shape == TabShape.Edge)
+                            {
+                                settings.Shape = TabShape.Rounded;
+                            }
                         }
                         settings.HideWhenSingleTab = ReadBool(key, "HideWhenSingleTab", settings.HideWhenSingleTab);
                         settings.DoubleClickBarNew = ReadBool(key, "DoubleClickBarNew", settings.DoubleClickBarNew);
@@ -362,6 +439,35 @@ namespace OfficeTabsAddin
                                 }
                             }
                         }
+
+                        // v2.3 values.
+                        object pinned = key.GetValue("PinnedDocs");
+                        if (pinned != null)
+                        {
+                            foreach (string line in Convert.ToString(pinned).Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                                settings.PinnedDocs.Add(line.Trim());
+                        }
+                        object closed = key.GetValue("ClosedDocs");
+                        if (closed != null)
+                        {
+                            foreach (string line in Convert.ToString(closed).Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                            {
+                                string p = line.Trim();
+                                if (p.Length > 0 && !settings.ClosedDocs.Contains(p)) settings.ClosedDocs.Add(p);
+                            }
+                            while (settings.ClosedDocs.Count > 15) settings.ClosedDocs.RemoveAt(settings.ClosedDocs.Count - 1);
+                        }
+                        object openPaths = key.GetValue("OpenDocs");
+                        if (openPaths != null)
+                        {
+                            foreach (string line in Convert.ToString(openPaths).Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                            {
+                                string p = line.Trim();
+                                if (p.Length > 0) settings.OpenDocPaths.Add(p);
+                            }
+                        }
+                        settings.RestoreOnStartup = ReadBool(key, "RestoreOnStartup", settings.RestoreOnStartup);
+                        settings.SessionEndedCleanly = ReadBool(key, "SessionEndedCleanly", settings.SessionEndedCleanly);
                     }
                 }
             }
@@ -446,6 +552,16 @@ namespace OfficeTabsAddin
                                 colorLines.Add(pair.Key + "\t" + pair.Value.ToString());
                         }
                         key.SetValue("TabColors", string.Join("\n", colorLines.ToArray()), RegistryValueKind.String);
+
+                        // v2.3 values. ShapeMigratedV23 is written on every
+                        // save so the one-time shape migration in Load()
+                        // can never fire twice.
+                        key.SetValue("ShapeMigratedV23", 1, RegistryValueKind.DWord);
+                        key.SetValue("PinnedDocs", string.Join("\n", new List<string>(PinnedDocs).ToArray()), RegistryValueKind.String);
+                        key.SetValue("ClosedDocs", string.Join("\n", ClosedDocs.ToArray()), RegistryValueKind.String);
+                        key.SetValue("OpenDocs", string.Join("\n", OpenDocPaths.ToArray()), RegistryValueKind.String);
+                        key.SetValue("RestoreOnStartup", RestoreOnStartup ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("SessionEndedCleanly", SessionEndedCleanly ? 1 : 0, RegistryValueKind.DWord);
                     }
                 }
             }

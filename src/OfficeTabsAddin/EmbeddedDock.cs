@@ -58,6 +58,25 @@ namespace OfficeTabsAddin
         private int _lastClientWidth, _lastClientHeight;
         private int _barHeight;
         private bool _aboveRibbon;
+        private int _maintainCalls;
+
+        // v2.3: per-host layout cache. Switching between two document
+        // windows re-attaches the bar again and again; when a window was
+        // already shifted once and nothing about it changed (same client
+        // size, same bar height/placement, children still in their
+        // recorded places), Attach reuses the recorded layout instead of
+        // re-enumerating and re-deciding everything. Restore() keeps the
+        // cache; any validation mismatch falls back to the full path.
+        private sealed class CachedLayout
+        {
+            public List<ChildInfo> Children;
+            public int BarY;
+            public int ClientWidth, ClientHeight;
+            public int BarHeight;
+            public bool AboveRibbon;
+        }
+
+        private readonly Dictionary<IntPtr, CachedLayout> _layoutCache = new Dictionary<IntPtr, CachedLayout>();
 
         public bool IsAttached { get { return _host != IntPtr.Zero; } }
         public IntPtr Host { get { return _host; } }
@@ -173,6 +192,14 @@ namespace OfficeTabsAddin
                 int clientHeight = client.Bottom - client.Top;
                 if (clientWidth <= 0 || clientHeight <= 0) return false;
 
+                // v2.3 fast path: reuse the recorded layout for this
+                // window when it is provably unchanged.
+                if (TryUseCachedLayout(host, barHeight, aboveRibbon, clientWidth, clientHeight))
+                {
+                    Apply(barHeight);
+                    return true;
+                }
+
                 List<ChildRect> children = EnumerateDirectChildren(host, exclude);
                 if (children.Count == 0) return false;
 
@@ -223,6 +250,8 @@ namespace OfficeTabsAddin
                 _lastClientWidth = clientWidth;
                 _lastClientHeight = clientHeight;
 
+                StoreCache(host, ribbonBottom, clientWidth, clientHeight, barHeight, aboveRibbon);
+
                 Apply(barHeight);
                 return true;
             }
@@ -234,11 +263,99 @@ namespace OfficeTabsAddin
             }
         }
 
+        // ---------------- Layout cache (v2.3) ----------------
+
+        private void StoreCache(IntPtr host, int barY, int clientWidth, int clientHeight, int barHeight, bool aboveRibbon)
+        {
+            var copy = new List<ChildInfo>();
+            foreach (ChildInfo c in _docChildren)
+            {
+                copy.Add(new ChildInfo
+                {
+                    Hwnd = c.Hwnd,
+                    X = c.X,
+                    Y = c.Y,
+                    Width = c.Width,
+                    Height = c.Height,
+                    RightAnchored = c.RightAnchored,
+                    BottomAnchored = c.BottomAnchored
+                });
+            }
+            if (_layoutCache.Count > 16) _layoutCache.Clear();
+            _layoutCache[host] = new CachedLayout
+            {
+                Children = copy,
+                BarY = barY,
+                ClientWidth = clientWidth,
+                ClientHeight = clientHeight,
+                BarHeight = barHeight,
+                AboveRibbon = aboveRibbon
+            };
+        }
+
+        /// <summary>
+        /// Validates and adopts the cached layout for a host window.
+        /// Every recorded child must still exist, still be a direct child
+        /// of the host, and still sit at its recorded Y (unshifted, after
+        /// a Restore) or at recorded Y + barHeight (still shifted). Any
+        /// doubt returns false and the caller does the full enumeration.
+        /// </summary>
+        private bool TryUseCachedLayout(IntPtr host, int barHeight, bool aboveRibbon, int clientWidth, int clientHeight)
+        {
+            CachedLayout cached;
+            if (!_layoutCache.TryGetValue(host, out cached)) return false;
+            if (cached.BarHeight != barHeight || cached.AboveRibbon != aboveRibbon) return false;
+            if (cached.ClientWidth != clientWidth || cached.ClientHeight != clientHeight) return false;
+            if (cached.Children.Count == 0) return false;
+
+            var origin = new POINT { X = 0, Y = 0 };
+            if (!ClientToScreen(host, ref origin)) return false;
+
+            foreach (ChildInfo c in cached.Children)
+            {
+                if (!IsWindow(c.Hwnd)) return false;
+                if (GetParent(c.Hwnd) != host) return false;
+                RECT wr;
+                if (!GetWindowRect(c.Hwnd, out wr)) return false;
+                int y = wr.Top - origin.Y;
+                if (y != c.Y && y != c.Y + barHeight) return false;
+            }
+
+            _docChildren.Clear();
+            foreach (ChildInfo c in cached.Children)
+            {
+                _docChildren.Add(new ChildInfo
+                {
+                    Hwnd = c.Hwnd,
+                    X = c.X,
+                    Y = c.Y,
+                    Width = c.Width,
+                    Height = c.Height,
+                    RightAnchored = c.RightAnchored,
+                    BottomAnchored = c.BottomAnchored
+                });
+            }
+            _host = host;
+            _barHeight = barHeight;
+            _aboveRibbon = aboveRibbon;
+            BarY = cached.BarY;
+            _origClientWidth = clientWidth;
+            _origClientHeight = clientHeight;
+            _lastClientWidth = clientWidth;
+            _lastClientHeight = clientHeight;
+            return true;
+        }
+
         /// <summary>
         /// Re-applies the shift when the host client size or the ribbon
         /// height changed. Call every timer tick while attached.
         /// exclude = the tab bar handle (so it is not counted as a
         /// top-docked child when recomputing the ribbon bottom).
+        /// v2.3: cheap by default — the per-tick cost is one GetClientRect;
+        /// the full child enumeration (for ribbon-height changes, e.g.
+        /// ribbon collapse) runs only when the size changed or every
+        /// 10th call (~1.5 s at the old cadence, ~15 s at watchdog
+        /// cadence is fine because size changes are caught immediately).
         /// </summary>
         public void Maintain(IntPtr exclude)
         {
@@ -251,13 +368,17 @@ namespace OfficeTabsAddin
                 int w = client.Right - client.Left;
                 int h = client.Bottom - client.Top;
 
+                bool sizeChanged = w != _lastClientWidth || h != _lastClientHeight;
+                _maintainCalls++;
+                if (!sizeChanged && (_maintainCalls % 10) != 0) return;
+
                 int ribbonBottom = BarY;
                 if (!_aboveRibbon)
                 {
                     ribbonBottom = ComputeRibbonBottom(EnumerateDirectChildren(_host, exclude));
                 }
 
-                if (w == _lastClientWidth && h == _lastClientHeight && ribbonBottom == BarY) return;
+                if (!sizeChanged && ribbonBottom == BarY) return;
                 _lastClientWidth = w;
                 _lastClientHeight = h;
                 BarY = ribbonBottom;

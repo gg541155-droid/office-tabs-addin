@@ -37,6 +37,7 @@ namespace OfficeTabsAddin
         private CheckBox _doubleClickBarNew;
         private CheckBox _altNSelect;
         private CheckBox _ctrlQToggle;
+        private CheckBox _restoreOnStartup; // v2.3
         private ComboBox _placement;
 
         // Style & Color
@@ -58,9 +59,10 @@ namespace OfficeTabsAddin
         private int _selectedColorArgb;
         private int _normalColorArgb;
 
+        // Index-aligned with the TabShape enum values.
         private static readonly string[] ShapeNames =
         {
-            "Imitate Edge", "Imitate Chrome", "Right Angle", "Left Rounded", "Right Rounded"
+            "Slanted Edge", "Imitate Chrome", "Right Angle", "Left Rounded", "Right Rounded", "Edge (Rounded)"
         };
 
         public SettingsForm(TabSettings settings)
@@ -86,7 +88,7 @@ namespace OfficeTabsAddin
 
             var about = new Label
             {
-                Text = "Office Tabs v2.2 — original clean-room add-in. Browser-style tabs for Excel, Word and PowerPoint.",
+                Text = "Office Tabs v2.3 — original clean-room add-in. Browser-style tabs for Excel, Word and PowerPoint.",
                 Left = 12,
                 Top = 456,
                 Width = 410,
@@ -121,11 +123,12 @@ namespace OfficeTabsAddin
             _doubleClickBarNew = AddCheck(page, "Double-click tab bar creates a new document", s.DoubleClickBarNew, left, ref y);
             _altNSelect = AddCheck(page, "Alt+N selects tab N (Alt+1 … Alt+9)", s.AltNSelect, left, ref y);
             _ctrlQToggle = AddCheck(page, "Hide/display tab bar shortcut: Ctrl+Q", s.CtrlQToggle, left, ref y);
+            _restoreOnStartup = AddCheck(page, "Restore open files on startup", s.RestoreOnStartup, left, ref y);
 
             y += 6;
             var shortcuts = new Label
             {
-                Text = "Tab switching:  Forward  Ctrl+Tab      Backward  Ctrl+Shift+Tab",
+                Text = "Tab switching:  Ctrl+Tab / Ctrl+Shift+Tab      Reopen closed tab:  Ctrl+Shift+T",
                 Left = left,
                 Top = y,
                 Width = 380,
@@ -283,6 +286,7 @@ namespace OfficeTabsAddin
             _settings.DoubleClickBarNew = _doubleClickBarNew.Checked;
             _settings.AltNSelect = _altNSelect.Checked;
             _settings.CtrlQToggle = _ctrlQToggle.Checked;
+            _settings.RestoreOnStartup = _restoreOnStartup.Checked;
             _settings.Placement = _placement.SelectedIndex == 1 ? BarPlacement.AboveRibbon : BarPlacement.BelowRibbon;
 
             // Style & Color

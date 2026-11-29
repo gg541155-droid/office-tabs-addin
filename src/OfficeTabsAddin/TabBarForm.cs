@@ -39,6 +39,7 @@ namespace OfficeTabsAddin
         private readonly TabSettings _settings;
         private readonly TabStripControl _strip;
         private readonly Button _menuButton;
+        private readonly Button _searchButton; // v2.3: tab search, far left of the bar
         private readonly EmbeddedDock _dock;
         private readonly List<string> _displayOrder = new List<string>();
         private List<DocItem> _orderedDocs = new List<DocItem>();
@@ -103,6 +104,20 @@ namespace OfficeTabsAddin
             _menuButton.Click += delegate { ShowDocumentList(); };
             Controls.Add(_menuButton);
             _menuButton.BringToFront();
+
+            // v2.3: tab search button at the FAR LEFT of the bar.
+            _searchButton = new Button();
+            _searchButton.Text = "🔍";
+            _searchButton.Dock = DockStyle.Left;
+            _searchButton.Width = 30;
+            _searchButton.FlatStyle = FlatStyle.Flat;
+            _searchButton.FlatAppearance.BorderSize = 0;
+            _searchButton.BackColor = BackColor;
+            _searchButton.Font = new Font("Segoe UI Symbol", 10f);
+            _searchButton.TabStop = false;
+            _searchButton.Click += delegate { ShowSearchPopup(); };
+            Controls.Add(_searchButton);
+            _searchButton.BringToFront();
 
             ApplyStripSettings();
         }
@@ -175,6 +190,60 @@ namespace OfficeTabsAddin
             }
         }
 
+        // ------------------------------------------------------------------
+        // v2.3: tab search popup (the 🔍 button at the far left of the
+        // bar) and the Favorites manager (the ribbon's static replacement
+        // for the v2.2 dynamic menus).
+        // ------------------------------------------------------------------
+
+        private void ShowSearchPopup()
+        {
+            List<DocItem> docs = _orderedDocs.Count > 0 ? new List<DocItem>(_orderedDocs) : _adapter.GetDocuments();
+            if (docs.Count == 0) return;
+            using (var popup = new TabSearchForm(docs))
+            {
+                popup.Location = PointToScreen(new Point(0, Height));
+                if (popup.ShowDialog(this) == DialogResult.OK && popup.Selected != null)
+                {
+                    ActivateDocument(popup.Selected);
+                }
+            }
+        }
+
+        /// <summary>Opens the Favorites manager dialog (ribbon "Manage Favorites…").</summary>
+        public void ShowFavoritesManager()
+        {
+            using (var dialog = new FavoritesManagerForm(this))
+            {
+                dialog.ShowDialog(this);
+            }
+        }
+
+        /// <summary>Creates a new (empty) favorites group in a scope, prompting for the name.</summary>
+        public void FavNewGroup(string scope)
+        {
+            string name = InputDialog.Prompt(this, "New Group", "Group name:",
+                FavoritesStore.NextDefaultGroupName(Favorites, scope));
+            if (string.IsNullOrEmpty(name)) return;
+            FavoritesStore.GetOrCreateGroup(Favorites, scope, name.Trim());
+            SaveFavorites();
+        }
+
+        /// <summary>Deletes a favorites group from a scope.</summary>
+        public void FavDeleteGroup(string scope, string groupName)
+        {
+            List<FavGroupData> groups = FavoritesStore.GetGroups(Favorites, scope);
+            FavGroupData group = FavoritesStore.FindGroup(Favorites, scope, groupName);
+            if (group != null) groups.Remove(group);
+            SaveFavorites();
+        }
+
+        /// <summary>Persists favorites after an external mutation (manager dialog).</summary>
+        public void FavPersist()
+        {
+            SaveFavorites();
+        }
+
         /// <summary>Show/Hide from the ribbon toggle. Hiding detaches the embedded bar and restores the host's children.</summary>
         public void SetBarVisible(bool visible)
         {
@@ -182,11 +251,13 @@ namespace OfficeTabsAddin
             _settings.Save();
             if (!visible)
             {
+                _strip.StopAnimation();
                 if (_mode == DockMode.Embedded) DetachEmbedded();
                 _mode = DockMode.None;
                 Hide();
             }
-            // When shown again, the Connect timer re-docks on its next tick.
+            // When shown again, the next Connect pulse (host event or
+            // watchdog) re-docks the bar.
         }
 
         /// <summary>Maps the persisted Selected Tab Color preset name to a colour (Empty = host default / tab accent).</summary>
@@ -206,14 +277,45 @@ namespace OfficeTabsAddin
         /// <summary>
         /// Tab switch in true single-window mode: show the target
         /// document's window first, activate it, then refresh — the
-        /// refresh hides the previously visible window and the Connect
-        /// timer re-attaches this bar to the newly visible window.
+        /// refresh hides the previously visible window and the re-dock
+        /// (event / watchdog pulse) re-attaches this bar to the newly
+        /// visible window.
+        /// v2.3 smoothness: both windows the switch touches are frozen
+        /// with WM_SETREDRAW across the whole operation so the user sees
+        /// ONE repaint at the end instead of a show/activate/hide
+        /// cascade, and the refresh is signature-checked (not forced).
         /// </summary>
         private void ActivateDocument(DocItem doc)
         {
-            _adapter.SetWindowVisible(doc, true);
-            _adapter.Activate(doc);
-            RefreshTabs(true);
+            if (doc == null) return;
+            IntPtr target = _adapter.GetDocumentWindowHandle(doc);
+            IntPtr current = _embeddedHost;
+            if (target != IntPtr.Zero) SendRedraw(target, false);
+            if (current != IntPtr.Zero && current != target) SendRedraw(current, false);
+            try
+            {
+                SetWindowVisibleCached(doc, true);
+                _adapter.Activate(doc);
+                RefreshTabs(false);
+            }
+            finally
+            {
+                if (target != IntPtr.Zero) { SendRedraw(target, true); RedrawWindowNow(target); }
+                if (current != IntPtr.Zero && current != target) SendRedraw(current, true);
+            }
+        }
+
+        // v2.3: last visibility state pushed to each document window —
+        // RefreshTabs used to re-issue Window.Visible for EVERY document
+        // on EVERY refresh (a COM round-trip + potential repaint each).
+        private readonly Dictionary<string, bool> _visState = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+        private void SetWindowVisibleCached(DocItem doc, bool visible)
+        {
+            bool last;
+            if (_visState.TryGetValue(doc.Key, out last) && last == visible) return;
+            _adapter.SetWindowVisible(doc, visible);
+            _visState[doc.Key] = visible;
         }
 
         /// <summary>
@@ -245,6 +347,11 @@ namespace OfficeTabsAddin
             foreach (DocItem doc in docs)
             {
                 if (_settings.IsLocked(doc.Key)) continue;
+                // v2.3: pinned tabs survive bulk closes (Close Others /
+                // Left / Right / All / Unlocked). A DIRECT close of the
+                // pinned tab itself still works — pin is position, not
+                // protection.
+                if (_settings.IsPinned(doc.Key)) continue;
                 _adapter.Close(doc);
             }
         }
@@ -296,6 +403,7 @@ namespace OfficeTabsAddin
             // Never leave a host window with shifted children behind,
             // and never leave a document window hidden (safety rule of
             // single-window mode).
+            _strip.StopAnimation(); // v2.3: no animation timer outlives the bar
             if (_mode == DockMode.Embedded) DetachEmbedded();
             try { _adapter.UnhideAll(); } catch (Exception) { /* shutting down anyway */ }
             base.OnFormClosed(e);
@@ -351,6 +459,12 @@ namespace OfficeTabsAddin
                     .ThenBy(d => _settings.GetGroup(d.Key), StringComparer.OrdinalIgnoreCase)
                     .ToList();
             }
+
+            // v2.3: pinned documents float to the very START of the bar
+            // (stable sort: group/drag order survives inside each class).
+            ordered = ordered
+                .OrderByDescending(d => _settings.IsPinned(d.Key) ? 1 : 0)
+                .ToList();
             _orderedDocs = ordered;
 
             var parts = new List<string>();
@@ -360,11 +474,16 @@ namespace OfficeTabsAddin
                     + "|" + _settings.GetGroup(d.Key)
                     + "|" + (_settings.IsLocked(d.Key) ? "L" : "")
                     + "|" + _settings.GetTabColor(d.Key)
-                    + "|" + (_settings.IsDetached(d.Key) ? "D" : ""));
+                    + "|" + (_settings.IsDetached(d.Key) ? "D" : "")
+                    + "|" + (_settings.IsPinned(d.Key) ? "P" : ""));
             }
             string signature = string.Join(";", parts.ToArray());
             if (!force && string.Equals(signature, _signature, StringComparison.Ordinal)) return;
             _signature = signature;
+
+            // v2.3: maintain the recently-closed stack + the persisted
+            // open-paths list (session restore) from the same diff.
+            TrackDocumentSetChanges(ordered);
 
             DocItem activeDoc = ordered.FirstOrDefault(d => d.IsActive);
             _activeDetached = activeDoc != null && _settings.IsDetached(activeDoc.Key);
@@ -382,7 +501,8 @@ namespace OfficeTabsAddin
                     Group = group,
                     GroupLabel = !string.IsNullOrEmpty(group) && group != previousGroup ? group : null,
                     Locked = _settings.IsLocked(doc.Key),
-                    ColorOverrideArgb = _settings.GetTabColor(doc.Key)
+                    ColorOverrideArgb = _settings.GetTabColor(doc.Key),
+                    Pinned = _settings.IsPinned(doc.Key)
                 });
                 previousGroup = group;
             }
@@ -402,14 +522,86 @@ namespace OfficeTabsAddin
                 {
                     // v2.2: detached documents keep their own visible
                     // top-level window — the hider never touches them.
+                    // v2.3: cached — the adapter is only called when the
+                    // desired visibility actually CHANGED.
                     if (_settings.IsDetached(doc.Key))
                     {
-                        _adapter.SetWindowVisible(doc, true);
+                        SetWindowVisibleCached(doc, true);
                         continue;
                     }
-                    _adapter.SetWindowVisible(doc, doc.IsActive);
+                    SetWindowVisibleCached(doc, doc.IsActive);
                 }
             }
+            else
+            {
+                // Single-window off (or PowerPoint): drop the visibility
+                // cache so a later toggle-on starts from ground truth.
+                _visState.Clear();
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // v2.3: recently-closed stack + session-restore bookkeeping.
+        // A document that was in the previous refreshed set and is gone
+        // now was closed — however it was closed (tab x, host close,
+        // Close All) — so its saved path goes onto the closed stack.
+        // ------------------------------------------------------------------
+
+        private HashSet<string> _lastDocKeys;
+
+        private void TrackDocumentSetChanges(List<DocItem> ordered)
+        {
+            var current = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DocItem d in ordered) current.Add(d.Key);
+
+            bool dirty = false;
+            if (_lastDocKeys != null)
+            {
+                foreach (string key in _lastDocKeys)
+                {
+                    if (!current.Contains(key) && IsSavedPath(key))
+                    {
+                        _settings.PushClosed(key);
+                        dirty = true;
+                    }
+                }
+            }
+            _lastDocKeys = current;
+
+            var openPaths = new List<string>();
+            foreach (DocItem d in ordered)
+            {
+                if (IsSavedPath(d.Key) && !openPaths.Contains(d.Key, StringComparer.OrdinalIgnoreCase))
+                {
+                    openPaths.Add(d.Key);
+                }
+            }
+            if (!openPaths.SequenceEqual(_settings.OpenDocPaths, StringComparer.OrdinalIgnoreCase))
+            {
+                _settings.OpenDocPaths = openPaths;
+                dirty = true;
+            }
+            if (dirty) _settings.Save();
+        }
+
+        /// <summary>
+        /// Reopens the most recently closed document (Ctrl+Shift+T).
+        /// Stack entries whose file no longer exists are dropped.
+        /// Returns true when a document was reopened.
+        /// </summary>
+        public bool ReopenLastClosed()
+        {
+            while (_settings.ClosedDocs.Count > 0)
+            {
+                string path = _settings.PopClosed();
+                _settings.Save();
+                if (path != null && System.IO.File.Exists(path))
+                {
+                    _adapter.OpenFiles(new[] { path });
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void OnTabReordered(int from, int to)
@@ -549,6 +741,20 @@ namespace OfficeTabsAddin
                 RefreshTabs(true);
             };
             menu.Items.Add(lockItem);
+
+            // v2.3: Pin / Unpin — pinned tabs sit compact at the bar
+            // start and are skipped by bulk closes.
+            bool pinned = _settings.IsPinned(doc.Key);
+            var pinItem = new ToolStripMenuItem(pinned ? "Unpin Tab" : "Pin Tab");
+            pinItem.Checked = pinned;
+            pinItem.CheckOnClick = false;
+            pinItem.Click += delegate
+            {
+                _settings.SetPinned(doc.Key, !_settings.IsPinned(doc.Key));
+                _settings.Save();
+                RefreshTabs(true);
+            };
+            menu.Items.Add(pinItem);
 
             if (_settings.GroupingEnabled)
             {
@@ -1105,6 +1311,31 @@ namespace OfficeTabsAddin
 
             menu.Items.Add(new ToolStripSeparator());
 
+            // v2.3: Recently Closed (this bar empty-area menu only).
+            var recentItem = new ToolStripMenuItem("Recently Closed");
+            if (_settings.ClosedDocs.Count == 0)
+            {
+                var none = new ToolStripMenuItem("(None)");
+                none.Enabled = false;
+                recentItem.DropDownItems.Add(none);
+            }
+            else
+            {
+                foreach (string path in _settings.ClosedDocs)
+                {
+                    string captured = path;
+                    var item = new ToolStripMenuItem(System.IO.Path.GetFileName(path));
+                    item.Click += delegate
+                    {
+                        _settings.ClosedDocs.RemoveAll(p => string.Equals(p, captured, StringComparison.OrdinalIgnoreCase));
+                        _settings.Save();
+                        if (System.IO.File.Exists(captured)) _adapter.OpenFiles(new[] { captured });
+                    };
+                    recentItem.DropDownItems.Add(item);
+                }
+            }
+            menu.Items.Add(recentItem);
+
             var settingsItem = new ToolStripMenuItem("Settings…");
             settingsItem.Click += delegate { ShowSettingsDialog(); };
             menu.Items.Add(settingsItem);
@@ -1163,11 +1394,15 @@ namespace OfficeTabsAddin
             int next = forward
                 ? (activeIndex + 1) % docs.Count
                 : (activeIndex - 1 + docs.Count) % docs.Count;
-            _adapter.Activate(docs[next]);
+            if (next != activeIndex)
+            {
+                ActivateDocument(docs[next]); // v2.3: same smooth switch path as a tab click
+            }
         }
 
         // ------------------------------------------------------------------
-        // Docking orchestration (called from the Connect timer, 150 ms)
+        // Docking orchestration (called from Connect: host events in
+        // event mode, the watchdog timer otherwise)
         // ------------------------------------------------------------------
 
         /// <summary>
@@ -1205,13 +1440,29 @@ namespace OfficeTabsAddin
                     PositionEmbedded();
                     return;
                 }
-                DetachEmbedded(); // active window changed: restore the old one first
             }
 
-            if (TryAttachEmbedded(hostHandle))
+            // v2.3: freeze redraw on the incoming window across the
+            // detach-from-old + embed-into-new sequence so the child
+            // re-shift never paints halfway (the visible "heaviness"
+            // when switching). Restored exactly once in the finally.
+            SendRedraw(hostHandle, false);
+            try
             {
-                PositionEmbedded();
-                return;
+                if (_mode == DockMode.Embedded)
+                {
+                    DetachEmbedded(); // active window changed: restore the old one first
+                }
+                if (TryAttachEmbedded(hostHandle))
+                {
+                    PositionEmbedded();
+                    return;
+                }
+            }
+            finally
+            {
+                SendRedraw(hostHandle, true);
+                RedrawWindowNow(hostHandle);
             }
 
             DockFloating(hostHandle);
@@ -1265,6 +1516,7 @@ namespace OfficeTabsAddin
         private void DetachEmbedded()
         {
             if (_mode != DockMode.Embedded) return;
+            _strip.StopAnimation(); // v2.3: animation belongs to the attached window
             try
             {
                 IntPtr myHandle = Handle;
@@ -1397,6 +1649,49 @@ namespace OfficeTabsAddin
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
 
+        // v2.3 redraw locking (WM_SETREDRAW) — SendMessageTimeout with
+        // ABORTIFHUNG so a busy host window can never hang the add-in.
+        private const int WM_SETREDRAW = 0x000B;
+        private const int SMTO_ABORTIFHUNG = 0x0002;
+        private const int SMTO_BLOCK = 0x0001;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam, int flags, int timeoutMs, out IntPtr result);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, int flags);
+
+        private const int RDW_INVALIDATE = 0x0001;
+        private const int RDW_ERASE = 0x0004;
+        private const int RDW_FRAME = 0x0400;
+        private const int RDW_ALLCHILDREN = 0x0080;
+        private const int RDW_UPDATENOW = 0x0100;
+
+        /// <summary>Turns a window's painting off/on without ever blocking on a hung host window.</summary>
+        private static void SendRedraw(IntPtr hwnd, bool on)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                IntPtr ignored;
+                SendMessageTimeout(hwnd, WM_SETREDRAW, on ? (IntPtr)1 : IntPtr.Zero, IntPtr.Zero,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, out ignored);
+            }
+            catch (Exception) { /* Redraw locking is best-effort polish. */ }
+        }
+
+        /// <summary>Forces one full repaint of a window (after redraw is turned back on).</summary>
+        private static void RedrawWindowNow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            }
+            catch (Exception) { /* Best effort. */ }
+        }
+
         [DllImport("user32.dll")]
         private static extern IntPtr GetParent(IntPtr hWnd);
 
@@ -1426,6 +1721,92 @@ namespace OfficeTabsAddin
         {
             if (IntPtr.Size == 8) SetWindowLongPtr64(hWnd, GWL_STYLE, new IntPtr(style));
             else SetWindowLong32(hWnd, GWL_STYLE, (int)style);
+        }
+    }
+
+    /// <summary>
+    /// v2.3 tab search popup: filter box + list of the open documents.
+    /// Typing filters, Enter switches to the selection, Esc closes.
+    /// </summary>
+    internal sealed class TabSearchForm : Form
+    {
+        private readonly List<DocItem> _all;
+        private readonly List<DocItem> _shown = new List<DocItem>();
+        private readonly TextBox _filter;
+        private readonly ListBox _list;
+
+        public DocItem Selected { get; private set; }
+
+        public TabSearchForm(List<DocItem> docs)
+        {
+            _all = docs ?? new List<DocItem>();
+
+            Text = "Search Tabs";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            ClientSize = new Size(320, 300);
+            Font = new Font("Segoe UI", 9f);
+            KeyPreview = true;
+
+            _filter = new TextBox { Left = 8, Top = 8, Width = 304 };
+            _filter.TextChanged += delegate { Refill(); };
+            Controls.Add(_filter);
+
+            _list = new ListBox { Left = 8, Top = 38, Width = 304, Height = 224, IntegralHeight = false };
+            _list.DoubleClick += delegate { AcceptSelection(); };
+            Controls.Add(_list);
+
+            Refill();
+            ActiveControl = _filter;
+        }
+
+        private void Refill()
+        {
+            string needle = (_filter.Text ?? string.Empty).Trim();
+            _shown.Clear();
+            _list.Items.Clear();
+            foreach (DocItem doc in _all)
+            {
+                if (needle.Length == 0 || doc.Title.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    _shown.Add(doc);
+                    _list.Items.Add(doc.IsActive ? "● " + doc.Title : doc.Title);
+                }
+            }
+            if (_list.Items.Count > 0) _list.SelectedIndex = 0;
+        }
+
+        private void AcceptSelection()
+        {
+            int index = _list.SelectedIndex;
+            if (index < 0 || index >= _shown.Count) return;
+            Selected = _shown[index];
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.Enter)
+            {
+                AcceptSelection();
+                return true;
+            }
+            if (keyData == Keys.Escape)
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+                return true;
+            }
+            if (keyData == Keys.Down && ActiveControl == _filter && _list.Items.Count > 0)
+            {
+                _list.Focus();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
     }
 }
