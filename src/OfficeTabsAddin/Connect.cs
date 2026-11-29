@@ -29,7 +29,7 @@ namespace OfficeTabsAddin
     [Guid("540D1B64-046E-41C5-84C0-A5F1D0A3DAFF")]
     [ProgId("OfficeTabsAddin.Connect")]
     [ClassInterface(ClassInterfaceType.None)]
-    public sealed class Connect : IDTExtensibility2
+    public sealed class Connect : IDTExtensibility2, IRibbonExtensibility
     {
         private object _application;
         private HostAdapter _adapter;
@@ -38,6 +38,7 @@ namespace OfficeTabsAddin
         private Timer _timer;
         private int _tickCount;
         private IntPtr _lastDockHandle = IntPtr.Zero;
+        private IRibbonUI _ribbonUi;
 
         // Low-level keyboard hook state (for Ctrl+Tab / Ctrl+Shift+Tab).
         private IntPtr _hookHandle;
@@ -92,6 +93,117 @@ namespace OfficeTabsAddin
         public void OnAddInsUpdate(ref Array custom)
         {
             // Nothing to do: there are no companion add-ins to react to.
+        }
+
+        // ------------------------------------------------------------------
+        // IRibbonExtensibility (v2): our own "Office Tabs" ribbon tab.
+        // The ribbon is only a control surface over the same state the
+        // tab bar uses (_settings / _tabBar / _adapter). If a host does
+        // not load the customUI, the tab bar remains fully functional.
+        // ------------------------------------------------------------------
+
+        public string GetCustomUI(string RibbonID)
+        {
+            return RibbonXml;
+        }
+
+        private const string RibbonXml =
+            "<customUI xmlns=\"http://schemas.microsoft.com/office/2006/01/customui\" onLoad=\"Ribbon_OnLoad\">" +
+            "<ribbon><tabs>" +
+            "<tab id=\"OfficeTabsTab\" label=\"Office Tabs\" insertAfterMso=\"TabHome\">" +
+            "<group id=\"OfficeTabsBarGroup\" label=\"Tab Bar\">" +
+            "<toggleButton id=\"btnToggleBar\" label=\"Show Tab Bar\" size=\"large\" imageMso=\"HappyFace\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_ToggleBar\" />" +
+            "<button id=\"btnNewDoc\" label=\"New Document\" size=\"large\" imageMso=\"FileNew\" onAction=\"Ribbon_New\" />" +
+            "<button id=\"btnSaveAll\" label=\"Save All\" size=\"large\" imageMso=\"FileSave\" onAction=\"Ribbon_SaveAll\" />" +
+            "<button id=\"btnCloseAll\" label=\"Close All\" size=\"large\" imageMso=\"FileClose\" onAction=\"Ribbon_CloseAll\" />" +
+            "</group>" +
+            "<group id=\"OfficeTabsLookGroup\" label=\"Look &amp; Position\">" +
+            "<toggleButton id=\"btnStyleNew\" label=\"New Style\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_StyleNew\" />" +
+            "<toggleButton id=\"btnStyleClassic\" label=\"Classic Style\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_StyleClassic\" />" +
+            "<toggleButton id=\"btnAboveRibbon\" label=\"Bar Above Ribbon\" getPressed=\"Ribbon_GetPressed\" onAction=\"Ribbon_Placement\" />" +
+            "<button id=\"btnSettings\" label=\"Settings / About\" imageMso=\"FileProperties\" onAction=\"Ribbon_Settings\" />" +
+            "</group>" +
+            "</tab>" +
+            "</tabs></ribbon></customUI>";
+
+        public void Ribbon_OnLoad(IRibbonUI ribbonUi)
+        {
+            _ribbonUi = ribbonUi;
+        }
+
+        public bool Ribbon_GetPressed(IRibbonControl control)
+        {
+            if (_settings == null) return false;
+            switch (control.Id)
+            {
+                case "btnToggleBar": return _settings.Visible;
+                case "btnStyleNew": return _settings.Style == TabStyle.New;
+                case "btnStyleClassic": return _settings.Style == TabStyle.Classic;
+                case "btnAboveRibbon": return _settings.Placement == BarPlacement.AboveRibbon;
+                default: return false;
+            }
+        }
+
+        public void Ribbon_ToggleBar(IRibbonControl control, bool pressed)
+        {
+            if (_tabBar != null) _tabBar.SetBarVisible(pressed);
+            else if (_settings != null) { _settings.Visible = pressed; _settings.Save(); }
+        }
+
+        public void Ribbon_New(IRibbonControl control)
+        {
+            if (_adapter != null) _adapter.CreateNew();
+        }
+
+        public void Ribbon_SaveAll(IRibbonControl control)
+        {
+            if (_adapter != null) _adapter.SaveAll();
+        }
+
+        public void Ribbon_CloseAll(IRibbonControl control)
+        {
+            if (_adapter == null) return;
+            foreach (DocItem doc in _adapter.GetDocuments()) _adapter.Close(doc);
+        }
+
+        public void Ribbon_StyleNew(IRibbonControl control, bool pressed)
+        {
+            if (_settings == null) return;
+            _settings.Style = TabStyle.New;
+            _settings.Save();
+            if (_tabBar != null) _tabBar.ApplySettings();
+            InvalidateRibbon();
+        }
+
+        public void Ribbon_StyleClassic(IRibbonControl control, bool pressed)
+        {
+            if (_settings == null) return;
+            _settings.Style = TabStyle.Classic;
+            _settings.Save();
+            if (_tabBar != null) _tabBar.ApplySettings();
+            InvalidateRibbon();
+        }
+
+        public void Ribbon_Placement(IRibbonControl control, bool pressed)
+        {
+            if (_settings == null) return;
+            // Toggle pressed = Above Ribbon; unpressed = Below Ribbon (default).
+            _settings.Placement = pressed ? BarPlacement.AboveRibbon : BarPlacement.BelowRibbon;
+            _settings.Save();
+            if (_tabBar != null) _tabBar.ApplySettings();
+            InvalidateRibbon();
+        }
+
+        public void Ribbon_Settings(IRibbonControl control)
+        {
+            if (_tabBar != null) _tabBar.ShowSettingsDialog();
+            InvalidateRibbon();
+        }
+
+        private void InvalidateRibbon()
+        {
+            try { if (_ribbonUi != null) _ribbonUi.Invalidate(); }
+            catch (Exception) { /* Ribbon may already be gone. */ }
         }
 
         public void OnStartupComplete(ref Array custom)

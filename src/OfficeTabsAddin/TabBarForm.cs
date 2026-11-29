@@ -1,24 +1,31 @@
 // TabBarForm.cs
-// Original clean-room code for the "Office Tabs" add-in.
+// Original clean-room code for the "Office Tabs" add-in (v2).
 //
-// A borderless WinForms strip that behaves like a browser tab bar:
-//   * one tab per open document of the host application
-//   * click a tab        -> activate that document
-//   * "x" on a tab       -> close that document
-//   * middle-click a tab -> close that document
-//   * "+" button, or double-click empty bar space -> new document
-//   * right-click a tab  -> Close / Close Others / Close All / Save / Save All
-//   * right-click empty space -> New / Save All / Close All /
-//                                Tab bar at Top / Tab bar at Bottom / Hide tab bar
+// The tab bar form. v2 design (matching the reference product's shape):
 //
-// The form is NOT parented into the Office window. Connect.cs polls the
-// host window rectangle and calls DockToHost() so the strip follows the
-// host. Truly re-parenting Office document windows into one frame
-// (SetParent / WS_CHILD) is intentionally deferred: see STUDY.md.
+//   EMBEDDED MODE (primary): the bar is SetParent-ed INTO the active
+//   document's top-level host window as a child window, sitting BELOW
+//   the ribbon and above the document area (EmbeddedDock shifts only
+//   the document-area children down to make room; title bar and ribbon
+//   are untouched). In Excel's SDI every workbook has its own window:
+//   when the active workbook window changes, the bar detaches from the
+//   old window (restoring its children) and attaches to the new one.
+//
+//   FLOATING MODE (fallback): if embedding or child-shifting fails for
+//   a host/version, the bar falls back to the v1.1 behaviour — a
+//   no-activation TopMost strip that follows the ACTIVE document
+//   window. Which path is active is decided per host window in
+//   DockToHost() and recorded in _mode.
+//
+// The bar itself: an owner-drawn TabStripControl (browser-style tabs,
+// color accents, group label segments, drag-reorder, "+" new tab) plus
+// a menu button at the far right (New / Save All / Close All / style /
+// placement / Settings / Hide).
 
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -26,64 +33,127 @@ namespace OfficeTabsAddin
 {
     public sealed class TabBarForm : Form
     {
-        private const int BarHeight = 30;
-        private const int TabMaxWidth = 220;
-        private const int TabMinWidth = 90;
+        private enum DockMode { None, Embedded, Floating }
 
         private readonly HostAdapter _adapter;
         private readonly TabSettings _settings;
-        private readonly FlowLayoutPanel _panel;
-        private readonly Button _newButton;
-        private readonly Dictionary<string, Button> _tabButtons;
-        private string _signature; // cheap change detection for the document list
+        private readonly TabStripControl _strip;
+        private readonly Button _menuButton;
+        private readonly EmbeddedDock _dock;
+        private readonly List<string> _displayOrder = new List<string>();
+        private List<DocItem> _orderedDocs = new List<DocItem>();
+        private string _signature = string.Empty;
+
+        private DockMode _mode = DockMode.None;
+        private IntPtr _embeddedHost = IntPtr.Zero;
+        private IntPtr _lastFloatingHost = IntPtr.Zero;
+        private long _savedStyle;
+        private long _savedExStyle;
+        private bool _stylesSaved;
 
         public TabBarForm(HostAdapter adapter, TabSettings settings)
         {
             if (adapter == null) throw new ArgumentNullException("adapter");
             _adapter = adapter;
             _settings = settings ?? new TabSettings();
-            _tabButtons = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
-            _signature = string.Empty;
+            _dock = new EmbeddedDock();
 
-            // Borderless strip, never in the taskbar, never stealing activation
-            // more than necessary.
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             Height = BarHeight;
             Width = 600;
-            BackColor = Color.FromArgb(240, 240, 240);
+            BackColor = Color.FromArgb(231, 231, 231);
             Font = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
 
-            _panel = new FlowLayoutPanel();
-            _panel.Dock = DockStyle.Fill;
-            _panel.FlowDirection = FlowDirection.LeftToRight;
-            _panel.WrapContents = false;
-            _panel.AutoScroll = true;
-            _panel.BackColor = BackColor;
-            _panel.Padding = new Padding(2, 2, 2, 0);
-            _panel.DoubleClick += OnBarDoubleClick;
-            Controls.Add(_panel);
+            _strip = new TabStripControl();
+            _strip.Dock = DockStyle.Fill;
+            _strip.TabActivated += delegate (DocItem doc) { _adapter.Activate(doc); };
+            _strip.TabCloseRequested += delegate (DocItem doc) { _adapter.Close(doc); };
+            _strip.NewRequested += delegate { _adapter.CreateNew(); };
+            _strip.TabContextMenuRequested += OnTabContextMenu;
+            _strip.EmptyContextMenuRequested += delegate { ShowMainMenu(PointToClient(MousePosition)); };
+            _strip.TabReordered += OnTabReordered;
+            Controls.Add(_strip);
 
-            _newButton = new Button();
-            _newButton.Text = "+";
-            _newButton.Width = 30;
-            _newButton.Height = 24;
-            _newButton.Margin = new Padding(2, 1, 0, 0);
-            _newButton.FlatStyle = FlatStyle.Flat;
-            _newButton.Click += delegate { _adapter.CreateNew(); };
-            _newButton.DoubleClick += delegate { _adapter.CreateNew(); };
+            _menuButton = new Button();
+            _menuButton.Text = "≡";
+            _menuButton.Dock = DockStyle.Right;
+            _menuButton.Width = 34;
+            _menuButton.FlatStyle = FlatStyle.Flat;
+            _menuButton.FlatAppearance.BorderSize = 0;
+            _menuButton.Font = new Font("Segoe UI", 12f, FontStyle.Bold);
+            _menuButton.Click += delegate { ShowMainMenu(new Point(Width - 190, Height)); };
+            Controls.Add(_menuButton);
+            _menuButton.BringToFront();
 
-            DoubleClick += OnBarDoubleClick;
+            ApplyStripSettings();
         }
 
-        private ToolTip _toolTip;
+        /// <summary>Bar height depends on the tab style: New is taller, Classic compact.</summary>
+        public int BarHeight
+        {
+            get { return _settings.Style == TabStyle.Classic ? 28 : 36; }
+        }
 
-        // v1.1: the strip must NEVER steal focus from the host. Clicking a
-        // tab used to activate this form, which disturbed the host window's
-        // focus/z-order and left the bar behind on the previous workbook
-        // window. ShowWithoutActivation + WS_EX_NOACTIVATE fix that: mouse
-        // clicks still reach the buttons, but the form never activates.
+        private void ApplyStripSettings()
+        {
+            if (_strip.MaxTabWidth != _settings.MaxTabWidth) _strip.MaxTabWidth = _settings.MaxTabWidth;
+            _strip.Classic = _settings.Style == TabStyle.Classic;
+            _strip.ColorCoding = _settings.ColorCoding;
+            if (Height != BarHeight) Height = BarHeight;
+        }
+
+        /// <summary>Called after settings change (ribbon / settings dialog): re-applies style and forces a re-attach so height/placement changes take effect.</summary>
+        public void ApplySettings()
+        {
+            ApplyStripSettings();
+            if (_mode == DockMode.Embedded) DetachEmbedded();
+            RefreshTabs(true);
+        }
+
+        public void ShowSettingsDialog()
+        {
+            using (var dialog = new SettingsForm(_settings))
+            {
+                if (dialog.ShowDialog() == DialogResult.OK)
+                {
+                    ApplySettings();
+                }
+            }
+        }
+
+        /// <summary>Show/Hide from the ribbon toggle. Hiding detaches the embedded bar and restores the host's children.</summary>
+        public void SetBarVisible(bool visible)
+        {
+            _settings.Visible = visible;
+            _settings.Save();
+            if (!visible)
+            {
+                if (_mode == DockMode.Embedded) DetachEmbedded();
+                _mode = DockMode.None;
+                Hide();
+            }
+            // When shown again, the Connect timer re-docks on its next tick.
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            RefreshTabs(true);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            // Never leave a host window with shifted children behind.
+            if (_mode == DockMode.Embedded) DetachEmbedded();
+            base.OnFormClosed(e);
+        }
+
+        // ------------------------------------------------------------------
+        // No-activation behaviour (floating mode; harmless when embedded)
+        // ------------------------------------------------------------------
+
         protected override bool ShowWithoutActivation
         {
             get { return true; }
@@ -101,123 +171,78 @@ namespace OfficeTabsAddin
             }
         }
 
-        protected override void OnLoad(EventArgs e)
-        {
-            base.OnLoad(e);
-            _toolTip = new ToolTip();
-            _toolTip.SetToolTip(_newButton, "New document");
-            RefreshTabs(true);
-        }
+        // ------------------------------------------------------------------
+        // Tabs: ordering, grouping, menus
+        // ------------------------------------------------------------------
 
-        protected override void OnFormClosed(FormClosedEventArgs e)
-        {
-            if (_toolTip != null)
-            {
-                _toolTip.Dispose();
-                _toolTip = null;
-            }
-            base.OnFormClosed(e);
-        }
-
-        /// <summary>Rebuilds the tabs when the host's document list changed.</summary>
         public void RefreshTabs(bool force)
         {
             List<DocItem> docs = _adapter.GetDocuments();
 
-            var parts = new List<string>();
+            // Reconcile the manual (drag) order with the live list.
+            var keys = new HashSet<string>(docs.Select(d => d.Key), StringComparer.OrdinalIgnoreCase);
+            _displayOrder.RemoveAll(k => !keys.Contains(k));
             foreach (DocItem d in docs)
             {
-                parts.Add(d.Key + "|" + (d.IsActive ? "1" : "0"));
+                if (!_displayOrder.Contains(d.Key, StringComparer.OrdinalIgnoreCase)) _displayOrder.Add(d.Key);
             }
-            string signature = string.Join(";", parts.ToArray());
-            if (!force && string.Equals(signature, _signature, StringComparison.Ordinal))
+
+            List<DocItem> ordered = docs
+                .OrderBy(d => _displayOrder.FindIndex(k => string.Equals(k, d.Key, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+
+            if (_settings.GroupingEnabled)
             {
-                return;
+                // Grouped segments first (alphabetical), ungrouped last;
+                // stable sort keeps the drag order inside each group.
+                ordered = ordered
+                    .OrderBy(d => string.IsNullOrEmpty(_settings.GetGroup(d.Key)) ? 1 : 0)
+                    .ThenBy(d => _settings.GetGroup(d.Key), StringComparer.OrdinalIgnoreCase)
+                    .ToList();
             }
+            _orderedDocs = ordered;
+
+            var parts = new List<string>();
+            foreach (DocItem d in ordered) parts.Add(d.Key + "|" + (d.IsActive ? "1" : "0") + "|" + _settings.GetGroup(d.Key));
+            string signature = string.Join(";", parts.ToArray());
+            if (!force && string.Equals(signature, _signature, StringComparison.Ordinal)) return;
             _signature = signature;
 
-            _panel.SuspendLayout();
-            try
+            var visuals = new List<TabVisual>();
+            string previousGroup = null;
+            foreach (DocItem doc in ordered)
             {
-                // Dispose the old tab holders (but never the shared "+" button).
-                var oldControls = new List<Control>();
-                foreach (Control c in _panel.Controls) oldControls.Add(c);
-                _panel.Controls.Clear();
-                foreach (Control c in oldControls)
+                string group = _settings.GroupingEnabled ? _settings.GetGroup(doc.Key) : string.Empty;
+                visuals.Add(new TabVisual
                 {
-                    if (!ReferenceEquals(c, _newButton)) c.Dispose();
-                }
-                _tabButtons.Clear();
-
-                foreach (DocItem doc in docs)
-                {
-                    _panel.Controls.Add(BuildTab(doc));
-                }
-                _panel.Controls.Add(_newButton);
+                    Doc = doc,
+                    Accent = TabStripControl.AccentFor(doc.Title),
+                    Group = group,
+                    GroupLabel = !string.IsNullOrEmpty(group) && group != previousGroup ? group : null
+                });
+                previousGroup = group;
             }
-            finally
-            {
-                _panel.ResumeLayout();
-            }
+            ApplyStripSettings();
+            _strip.SetTabs(visuals);
         }
 
-        private Control BuildTab(DocItem doc)
+        private void OnTabReordered(int from, int to)
         {
-            var holder = new Panel();
-            holder.Width = Math.Max(TabMinWidth, Math.Min(TabMaxWidth, 40 + doc.Title.Length * 7));
-            holder.Height = 26;
-            holder.Margin = new Padding(1, 0, 1, 0);
-            holder.BackColor = doc.IsActive ? Color.White : Color.FromArgb(218, 218, 218);
-
-            var title = new Button();
-            title.Dock = DockStyle.Fill;
-            title.FlatStyle = FlatStyle.Flat;
-            title.FlatAppearance.BorderSize = 0;
-            title.BackColor = holder.BackColor;
-            title.TextAlign = ContentAlignment.MiddleLeft;
-            title.Text = doc.Title;
-            title.Tag = doc;
-            title.MouseDown += OnTabMouseDown;
-            title.Click += delegate { _adapter.Activate(doc); };
-            title.ContextMenuStrip = BuildTabMenu(doc);
-            if (_toolTip != null) _toolTip.SetToolTip(title, doc.Key);
-
-            var close = new Button();
-            close.Dock = DockStyle.Right;
-            close.Width = 20;
-            close.FlatStyle = FlatStyle.Flat;
-            close.FlatAppearance.BorderSize = 0;
-            close.BackColor = holder.BackColor;
-            close.Text = "x";
-            close.Font = new Font(Font.FontFamily, 8f);
-            close.Tag = doc;
-            close.Click += delegate { _adapter.Close(doc); };
-
-            // WinForms docks the last-added control first, so adding the
-            // title first and the close button second docks close to the
-            // right and lets the title fill what remains.
-            holder.Controls.Add(title);
-            holder.Controls.Add(close);
-            _tabButtons[doc.Key] = title;
-            return holder;
+            if (from < 0 || to < 0 || from >= _orderedDocs.Count || to >= _orderedDocs.Count) return;
+            string fromKey = _orderedDocs[from].Key;
+            string toKey = _orderedDocs[to].Key;
+            int fromOrder = _displayOrder.FindIndex(k => string.Equals(k, fromKey, StringComparison.OrdinalIgnoreCase));
+            int toOrder = _displayOrder.FindIndex(k => string.Equals(k, toKey, StringComparison.OrdinalIgnoreCase));
+            if (fromOrder < 0 || toOrder < 0) return;
+            _displayOrder.RemoveAt(fromOrder);
+            _displayOrder.Insert(toOrder, fromKey);
+            RefreshTabs(true);
         }
 
-        private void OnTabMouseDown(object sender, MouseEventArgs e)
+        private void OnTabContextMenu(DocItem doc, Point location)
         {
-            var button = sender as Button;
-            if (button == null) return;
-            var doc = button.Tag as DocItem;
-            if (doc == null) return;
-
-            if (e.Button == MouseButtons.Middle)
-            {
-                _adapter.Close(doc);
-            }
-        }
-
-        private void OnBarDoubleClick(object sender, EventArgs e)
-        {
-            _adapter.CreateNew();
+            ContextMenuStrip menu = BuildTabMenu(doc);
+            menu.Show(_strip, location);
         }
 
         private ContextMenuStrip BuildTabMenu(DocItem doc)
@@ -246,7 +271,127 @@ namespace OfficeTabsAddin
             saveAllItem.Click += delegate { _adapter.SaveAll(); };
             menu.Items.Add(saveAllItem);
 
+            if (_settings.GroupingEnabled)
+            {
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(BuildGroupMenu(doc));
+            }
+
             return menu;
+        }
+
+        private ToolStripMenuItem BuildGroupMenu(DocItem doc)
+        {
+            var root = new ToolStripMenuItem("Move to Group");
+            string current = _settings.GetGroup(doc.Key);
+
+            var noneItem = new ToolStripMenuItem("(No group)");
+            noneItem.Checked = string.IsNullOrEmpty(current);
+            noneItem.Click += delegate { _settings.SetGroup(doc.Key, string.Empty); _settings.Save(); RefreshTabs(true); };
+            root.DropDownItems.Add(noneItem);
+
+            foreach (string name in _settings.GetGroupNames())
+            {
+                string captured = name;
+                var item = new ToolStripMenuItem(captured);
+                item.Checked = string.Equals(current, captured, StringComparison.OrdinalIgnoreCase);
+                item.Click += delegate { _settings.SetGroup(doc.Key, captured); _settings.Save(); RefreshTabs(true); };
+                root.DropDownItems.Add(item);
+            }
+
+            root.DropDownItems.Add(new ToolStripSeparator());
+            var newItem = new ToolStripMenuItem("New Group…");
+            newItem.Click += delegate
+            {
+                string name = PromptForGroupName();
+                if (!string.IsNullOrEmpty(name))
+                {
+                    _settings.SetGroup(doc.Key, name);
+                    _settings.Save();
+                    RefreshTabs(true);
+                }
+            };
+            root.DropDownItems.Add(newItem);
+
+            return root;
+        }
+
+        private string PromptForGroupName()
+        {
+            using (var dialog = new Form())
+            {
+                dialog.Text = "New Group";
+                dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dialog.MaximizeBox = false;
+                dialog.MinimizeBox = false;
+                dialog.ShowInTaskbar = false;
+                dialog.StartPosition = FormStartPosition.CenterScreen;
+                dialog.ClientSize = new Size(280, 110);
+
+                var label = new Label { Text = "Group name:", Left = 12, Top = 12, Width = 250 };
+                var box = new TextBox { Left = 12, Top = 36, Width = 256 };
+                var ok = new Button { Text = "OK", Left = 112, Top = 70, Width = 75, DialogResult = DialogResult.OK };
+                var cancel = new Button { Text = "Cancel", Left = 193, Top = 70, Width = 75, DialogResult = DialogResult.Cancel };
+                dialog.Controls.Add(label);
+                dialog.Controls.Add(box);
+                dialog.Controls.Add(ok);
+                dialog.Controls.Add(cancel);
+                dialog.AcceptButton = ok;
+                dialog.CancelButton = cancel;
+
+                return dialog.ShowDialog() == DialogResult.OK ? box.Text.Trim() : null;
+            }
+        }
+
+        private void ShowMainMenu(Point location)
+        {
+            var menu = new ContextMenuStrip();
+
+            var newItem = new ToolStripMenuItem("New");
+            newItem.Click += delegate { _adapter.CreateNew(); };
+            menu.Items.Add(newItem);
+
+            var saveAllItem = new ToolStripMenuItem("Save All");
+            saveAllItem.Click += delegate { _adapter.SaveAll(); };
+            menu.Items.Add(saveAllItem);
+
+            var closeAllItem = new ToolStripMenuItem("Close All");
+            closeAllItem.Click += delegate { CloseAll(); };
+            menu.Items.Add(closeAllItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            var styleNew = new ToolStripMenuItem("Style: New");
+            styleNew.Checked = _settings.Style == TabStyle.New;
+            styleNew.Click += delegate { _settings.Style = TabStyle.New; _settings.Save(); ApplySettings(); };
+            menu.Items.Add(styleNew);
+
+            var styleClassic = new ToolStripMenuItem("Style: Classic");
+            styleClassic.Checked = _settings.Style == TabStyle.Classic;
+            styleClassic.Click += delegate { _settings.Style = TabStyle.Classic; _settings.Save(); ApplySettings(); };
+            menu.Items.Add(styleClassic);
+
+            var belowItem = new ToolStripMenuItem("Bar Below Ribbon");
+            belowItem.Checked = _settings.Placement == BarPlacement.BelowRibbon;
+            belowItem.Click += delegate { _settings.Placement = BarPlacement.BelowRibbon; _settings.Save(); ApplySettings(); };
+            menu.Items.Add(belowItem);
+
+            var aboveItem = new ToolStripMenuItem("Bar Above Ribbon");
+            aboveItem.Checked = _settings.Placement == BarPlacement.AboveRibbon;
+            aboveItem.Click += delegate { _settings.Placement = BarPlacement.AboveRibbon; _settings.Save(); ApplySettings(); };
+            menu.Items.Add(aboveItem);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            var settingsItem = new ToolStripMenuItem("Settings…");
+            settingsItem.Click += delegate { ShowSettingsDialog(); };
+            menu.Items.Add(settingsItem);
+
+            var hideItem = new ToolStripMenuItem("Hide Tab Bar");
+            hideItem.Click += delegate { SetBarVisible(false); };
+            menu.Items.Add(hideItem);
+
+            menu.Show(this, location);
         }
 
         private void CloseOthers(DocItem keep)
@@ -263,7 +408,6 @@ namespace OfficeTabsAddin
 
         private void CloseAll()
         {
-            // Snapshot first: closing changes the collection while we iterate.
             List<DocItem> docs = _adapter.GetDocuments();
             foreach (DocItem doc in docs)
             {
@@ -271,10 +415,10 @@ namespace OfficeTabsAddin
             }
         }
 
-        /// <summary>Cycles activation to the next (or previous) document. Used by Ctrl+Tab handling.</summary>
+        /// <summary>Cycles activation to the next (or previous) document. Used by Ctrl+Tab handling in Connect.</summary>
         public void Cycle(bool forward)
         {
-            List<DocItem> docs = _adapter.GetDocuments();
+            List<DocItem> docs = _orderedDocs.Count > 0 ? _orderedDocs : _adapter.GetDocuments();
             if (docs.Count == 0) return;
 
             int activeIndex = -1;
@@ -291,83 +435,132 @@ namespace OfficeTabsAddin
         }
 
         // ------------------------------------------------------------------
-        // Docking: follow the host's main window rectangle.
+        // Docking orchestration (called from the Connect timer, 150 ms)
         // ------------------------------------------------------------------
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct RECT
-        {
-            public int Left;
-            public int Top;
-            public int Right;
-            public int Bottom;
-        }
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-        [DllImport("user32.dll")]
-        private static extern bool IsWindowVisible(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        private static extern bool IsIconic(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetForegroundWindow();
-
-        [DllImport("user32.dll")]
-        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
-            int x, int y, int cx, int cy, uint uFlags);
-
-        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        private const uint SWP_NOACTIVATE = 0x0010;
-        private const uint SWP_SHOWWINDOW = 0x0040;
-
-        private IntPtr _lastHostHandle = IntPtr.Zero;
-
         /// <summary>
-        /// True when the current foreground window belongs to the same
-        /// process as the given host window (e.g. another workbook window
-        /// of the same Excel process became active).
-        /// </summary>
-        private static bool ForegroundBelongsToSameProcess(IntPtr hostHandle)
-        {
-            try
-            {
-                IntPtr foreground = GetForegroundWindow();
-                if (foreground == IntPtr.Zero || hostHandle == IntPtr.Zero) return false;
-                uint foregroundPid, hostPid;
-                GetWindowThreadProcessId(foreground, out foregroundPid);
-                GetWindowThreadProcessId(hostHandle, out hostPid);
-                return foregroundPid != 0 && foregroundPid == hostPid;
-            }
-            catch (Exception) { return false; }
-        }
-
-        /// <summary>
-        /// Positions the strip along the top (or bottom) edge of the host
-        /// window. Called from a polling timer in Connect.cs (150 ms), which
-        /// is simple and robust compared to subclassing the host window.
-        /// v1.1: the caller passes the ACTIVE document window's handle, so
-        /// when the user switches workbooks the handle changes — detect
-        /// that, force a re-dock + Show, and re-assert position AND
-        /// z-order (HWND_TOPMOST, without activation) on every tick.
+        /// Docks the bar to the given ACTIVE document window. Tries
+        /// EMBEDDED mode first; falls back to FLOATING for this window
+        /// when embedding fails. Handles active-window changes by
+        /// detaching (with restore) from the previous window.
         /// </summary>
         public void DockToHost(IntPtr hostHandle)
         {
-            if (hostHandle == IntPtr.Zero) { Hide(); return; }
+            if (!_settings.Visible)
+            {
+                if (_mode == DockMode.Embedded) DetachEmbedded();
+                _mode = DockMode.None;
+                Hide();
+                return;
+            }
+            if (hostHandle == IntPtr.Zero || !IsWindow(hostHandle))
+            {
+                if (_mode == DockMode.Embedded) DetachEmbedded();
+                _mode = DockMode.None;
+                Hide();
+                return;
+            }
 
-            bool handleChanged = hostHandle != _lastHostHandle;
+            if (_mode == DockMode.Embedded)
+            {
+                if (_embeddedHost == hostHandle)
+                {
+                    _dock.Maintain(Handle);
+                    PositionEmbedded();
+                    return;
+                }
+                DetachEmbedded(); // active window changed: restore the old one first
+            }
+
+            if (TryAttachEmbedded(hostHandle))
+            {
+                PositionEmbedded();
+                return;
+            }
+
+            DockFloating(hostHandle);
+        }
+
+        // ---------------- Embedded mode ----------------
+
+        private bool TryAttachEmbedded(IntPtr host)
+        {
+            try
+            {
+                IntPtr myHandle = Handle; // force handle creation
+                if (!_dock.Attach(host, BarHeight, myHandle, _settings.Placement == BarPlacement.AboveRibbon))
+                {
+                    return false;
+                }
+
+                if (!_stylesSaved)
+                {
+                    _savedStyle = GetStyle(myHandle);
+                    _savedExStyle = GetExStyle(myHandle);
+                    _stylesSaved = true;
+                }
+
+                long style = _savedStyle;
+                style &= ~WS_POPUP & ~WS_CAPTION & ~WS_THICKFRAME & ~WS_MINIMIZEBOX & ~WS_MAXIMIZEBOX & ~WS_SYSMENU;
+                style |= WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS;
+                SetStyle(myHandle, style);
+
+                SetParent(myHandle, host);
+                if (GetParent(myHandle) != host)
+                {
+                    // Roll back: unshift the children, restore the style.
+                    _dock.Restore();
+                    SetStyle(myHandle, _savedStyle);
+                    return false;
+                }
+
+                _mode = DockMode.Embedded;
+                _embeddedHost = host;
+                if (!Visible) Show();
+                return true;
+            }
+            catch (Exception)
+            {
+                try { _dock.Restore(); } catch (Exception) { /* best effort */ }
+                return false;
+            }
+        }
+
+        private void DetachEmbedded()
+        {
+            if (_mode != DockMode.Embedded) return;
+            try
+            {
+                IntPtr myHandle = Handle;
+                SetParent(myHandle, IntPtr.Zero);
+                if (_stylesSaved) SetStyle(myHandle, _savedStyle);
+            }
+            catch (Exception) { /* Host may already be gone. */ }
+            try { _dock.Restore(); } catch (Exception) { /* best effort */ }
+            _mode = DockMode.None;
+            _embeddedHost = IntPtr.Zero;
+        }
+
+        private void PositionEmbedded()
+        {
+            int width = _dock.HostClientWidth;
+            if (width <= 0) return;
+            if (!Visible) Show();
+            SetWindowPos(Handle, HWND_TOP, 0, _dock.BarY, width, BarHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+
+        // ---------------- Floating fallback (v1.1 behaviour) ----------------
+
+        private void DockFloating(IntPtr hostHandle)
+        {
+            _mode = DockMode.Floating;
+            bool handleChanged = hostHandle != _lastFloatingHost;
 
             if (!IsWindowVisible(hostHandle) || IsIconic(hostHandle))
             {
-                // Do not hide just because the previously tracked window was
-                // minimized/hidden when another window of the same host
-                // process (another workbook) is now in the foreground —
-                // the next tick will be handed that window's handle.
+                // Do not hide just because the previously tracked window
+                // was minimized when another window of the same host
+                // process is now in the foreground.
                 if (ForegroundBelongsToSameProcess(hostHandle)) return;
                 Hide();
                 return;
@@ -389,18 +582,114 @@ namespace OfficeTabsAddin
                 : rect.Top;
 
             if (!Visible) Show(); // ShowWithoutActivation: never steals focus
-
-            // Re-assert bounds and topmost z-order every tick (and always
-            // when the tracked window changed), without activating.
             if (handleChanged || Left != rect.Left || Top != top || Width != width || Height != BarHeight)
             {
                 SetBounds(rect.Left, top, width, BarHeight);
             }
-            TopMost = true; // stay above the host; we only exist while it does
+            TopMost = true;
             SetWindowPos(Handle, HWND_TOPMOST, rect.Left, top, width, BarHeight,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
-            _lastHostHandle = hostHandle;
+            _lastFloatingHost = hostHandle;
+        }
+
+        private static bool ForegroundBelongsToSameProcess(IntPtr hostHandle)
+        {
+            try
+            {
+                IntPtr foreground = GetForegroundWindow();
+                if (foreground == IntPtr.Zero || hostHandle == IntPtr.Zero) return false;
+                uint foregroundPid, hostPid;
+                GetWindowThreadProcessId(foreground, out foregroundPid);
+                GetWindowThreadProcessId(hostHandle, out hostPid);
+                return foregroundPid != 0 && foregroundPid == hostPid;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // ---------------- Win32 ----------------
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        private const long WS_POPUP = unchecked((long)0x80000000);
+        private const long WS_CHILD = 0x40000000L;
+        private const long WS_VISIBLE = 0x10000000L;
+        private const long WS_CLIPSIBLINGS = 0x04000000L;
+        private const long WS_CAPTION = 0x00C00000L;
+        private const long WS_THICKFRAME = 0x00040000L;
+        private const long WS_MINIMIZEBOX = 0x00020000L;
+        private const long WS_MAXIMIZEBOX = 0x00010000L;
+        private const long WS_SYSMENU = 0x00080000L;
+
+        private const int GWL_STYLE = -16;
+        private const int GWL_EXSTYLE = -20;
+
+        private static readonly IntPtr HWND_TOP = IntPtr.Zero;
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
+            int x, int y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetParent(IntPtr hWnd);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLong")]
+        private static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLong")]
+        private static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")]
+        private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr")]
+        private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        private static long GetStyle(IntPtr hWnd)
+        {
+            return IntPtr.Size == 8 ? GetWindowLongPtr64(hWnd, GWL_STYLE).ToInt64() : GetWindowLong32(hWnd, GWL_STYLE);
+        }
+
+        private static long GetExStyle(IntPtr hWnd)
+        {
+            return IntPtr.Size == 8 ? GetWindowLongPtr64(hWnd, GWL_EXSTYLE).ToInt64() : GetWindowLong32(hWnd, GWL_EXSTYLE);
+        }
+
+        private static void SetStyle(IntPtr hWnd, long style)
+        {
+            if (IntPtr.Size == 8) SetWindowLongPtr64(hWnd, GWL_STYLE, new IntPtr(style));
+            else SetWindowLong32(hWnd, GWL_STYLE, (int)style);
         }
     }
 }

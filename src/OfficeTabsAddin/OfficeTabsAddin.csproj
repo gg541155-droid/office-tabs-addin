@@ -47,7 +47,13 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Connect.cs" />
+    <Compile Include="EmbeddedDock.cs" />
     <Compile Include="Extensibility.cs" />
+    <Compile Include="RibbonExtensibility.cs" />
+    <Compile Include="SettingsForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="TabStripControl.cs" />
     <Compile Include="HostAdapter.cs" />
     <Compile Include="TabBarForm.cs">
       <SubType>Form</SubType>
