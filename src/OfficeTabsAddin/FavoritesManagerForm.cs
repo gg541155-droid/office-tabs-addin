@@ -142,9 +142,9 @@ namespace OfficeTabsAddin
             if (name == null) return;
             FavGroupData group = FavoritesStore.FindGroup(_bar.Favorites, CurrentScope, name);
             if (group == null) return;
-            foreach (FavoritesFile file in group.Files)
+            foreach (string path in group.Files)
             {
-                _files.Items.Add(file.Path);
+                _files.Items.Add(path);
             }
         }
     }
