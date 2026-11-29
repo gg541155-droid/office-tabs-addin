@@ -54,6 +54,22 @@ namespace OfficeTabsAddin
         private bool _stylesSaved;
         private int _currentBarHeight;
 
+        // v2.3.3 BAR-GEOMETRY INVARIANT: the expected rect of this
+        // bar inside its frame, recorded by PositionEmbedded at every
+        // intentional layout pass (attach, resize follow, height
+        // change). EmbeddedDock.Maintain guards the DOCUMENT
+        // children's positions, but until now nothing guarded the
+        // BAR's own rect: the same host re-layout that provably moves
+        // the document child (see the "Dock invariant" log entries)
+        // can move/resize/cover the bar itself, and the bar then
+        // visually vanishes or jumps while the log stays silent —
+        // consistent with the user's "bar appears and disappears"
+        // film, whose session log shows NO hide/dispose/suspend from
+        // our side. VerifyBarGeometry (below) closes that hole.
+        private int _expectedBarY = -1;   // -1 = never positioned yet
+        private int _expectedBarHeight;
+        private int _barGeometryCorrections;
+
         public TabBarForm(TabBarCoordinator coordinator, IntPtr frameHandle)
         {
             if (coordinator == null) throw new ArgumentNullException("coordinator");
@@ -673,6 +689,7 @@ namespace OfficeTabsAddin
             if (_mode == DockMode.Embedded)
             {
                 _dock.Maintain(Handle);
+                VerifyBarGeometry();
                 PositionEmbedded();
             }
             else if (_mode == DockMode.Floating)
@@ -749,6 +766,75 @@ namespace OfficeTabsAddin
             if (width <= 0) return;
             if (!Visible) Show();
             SetWindowPos(Handle, HWND_TOP, 0, _dock.BarY, width, BarHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            // v2.3.3: every intentional layout pass re-records the
+            // expected bar geometry from the values just applied —
+            // VerifyBarGeometry restores THIS rect, never a stale one.
+            _expectedBarY = _dock.BarY;
+            _expectedBarHeight = BarHeight;
+        }
+
+        /// <summary>
+        /// v2.3.3 BAR-GEOMETRY INVARIANT (the document children had
+        /// one since v2.3.2; the bar itself did not): the bar must sit
+        /// at (0, recorded BarY) inside its frame, at the frame's
+        /// current client width and its current intended height, and
+        /// must be window-visible whenever its frame is. Runs on every
+        /// MaintainDock; the check is one GetWindowRect on the bar
+        /// plus one on the frame's client origin. A deviation &gt;
+        /// 2 px (or invisibility under a visible frame) restores the
+        /// rect via PositionEmbedded and is counted/logged like the
+        /// dock invariant (at 1 and every 25). Legitimate changes
+        /// never fight it: when the dock's BarY moved with the host's
+        /// top-docked area, or the bar's own height changed (tab
+        /// wrap/multi-line, style change), the recorded expectation
+        /// no longer matches the CURRENT intended values and the
+        /// check stands down — PositionEmbedded re-records the new
+        /// expectation in the same pass.
+        /// </summary>
+        private void VerifyBarGeometry()
+        {
+            if (_mode != DockMode.Embedded) return;
+            if (_expectedBarY < 0) return; // never positioned yet
+            if (_expectedBarY != _dock.BarY || _expectedBarHeight != BarHeight) return;
+            try
+            {
+                var origin = new POINT { X = 0, Y = 0 };
+                if (!ClientToScreen(_frame, ref origin)) return;
+                RECT wr;
+                if (!GetWindowRect(Handle, out wr)) return;
+
+                int x = wr.Left - origin.X;
+                int y = wr.Top - origin.Y;
+                int w = wr.Right - wr.Left;
+                int h = wr.Bottom - wr.Top;
+                int expectedWidth = _dock.HostClientWidth;
+
+                bool deviated =
+                    Math.Abs(x) > 2
+                    || Math.Abs(y - _expectedBarY) > 2
+                    || Math.Abs(h - _expectedBarHeight) > 2
+                    || (expectedWidth > 0 && Math.Abs(w - expectedWidth) > 2);
+
+                // Invisible while the frame is visible (and this bar
+                // is not user-suspended — a suspended bar is disposed,
+                // never merely hidden, so a live embedded bar under a
+                // visible frame must be visible).
+                if (!deviated && IsWindowVisible(_frame) && !IsWindowVisible(Handle))
+                {
+                    deviated = true;
+                }
+                if (!deviated) return;
+
+                PositionEmbedded(); // restores position/size/visibility + re-records
+
+                _barGeometryCorrections++;
+                if (_barGeometryCorrections == 1 || (_barGeometryCorrections % 25) == 0)
+                {
+                    RibbonLog.Write("Bar geometry: restored bar rect after host re-layout (corrections="
+                        + _barGeometryCorrections + "), frame 0x" + _frame.ToString("X"));
+                }
+            }
+            catch (Exception) { /* Next pulse retries. */ }
         }
 
         // ---------------- Floating fallback ----------------
@@ -812,6 +898,16 @@ namespace OfficeTabsAddin
             public int Right;
             public int Bottom;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
 
         private const long WS_POPUP = unchecked((long)0x80000000);
         private const long WS_CHILD = 0x40000000L;

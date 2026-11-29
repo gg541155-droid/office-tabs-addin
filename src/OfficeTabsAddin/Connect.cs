@@ -487,6 +487,19 @@ namespace OfficeTabsAddin
 
             InstallKeyboardHook();
             RibbonLog.WriteTimed("Engine started (events=" + _eventsActive + ")");
+
+            // v2.3.3 IMMEDIATE FIRST FRAME: a document opened during
+            // host startup fires WorkbookOpen BEFORE this engine
+            // exists, so no event will ever announce it to us — and
+            // in the user's ribbon.log the frame was only picked up
+            // by a later throttled pulse ("First frame seen" at
+            // +2559 ms, bar visible ~3.1 s after launch, which he
+            // filmed as the bar "appearing and disappearing"). Run
+            // ONE full reconcile right now, bypassing the pulse
+            // throttle, so an already-open document's frame is seen
+            // at once; normal coalescing resumes from here.
+            RibbonLog.WriteTimed("Immediate reconcile at engine start");
+            ExecutePulse();
         }
 
         /// <summary>
@@ -589,6 +602,18 @@ namespace OfficeTabsAddin
 
         private void OnHostEvent()
         {
+            // v2.3.3: frame/bar CREATION bypasses the pulse throttle.
+            // The coalescing in RequestPulse exists to throttle the
+            // heavy tab-list refresh during open/activate bursts —
+            // but a NEW frame's bar must be created the moment its
+            // open/activate event lands, not up to a throttle window
+            // (plus watchdog cadence) later. The coordinator's
+            // structural pass (frame resolution + visibility + bar
+            // creation/maintenance, no render) is light enough to run
+            // unthrottled on every host event; the full refresh still
+            // goes through RequestPulse as before.
+            try { if (_bars != null) _bars.ReconcileStructure(); }
+            catch (Exception) { /* A transient COM error must never crash the host. */ }
             RequestPulse();
         }
 

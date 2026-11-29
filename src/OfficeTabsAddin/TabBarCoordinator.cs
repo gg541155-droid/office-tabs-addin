@@ -107,8 +107,13 @@ namespace OfficeTabsAddin
         //
         // Fix: embeds and the extra repaints are queued here and run
         // on a 50 ms WinForms timer, AFTER the host has painted:
-        //   embed ~300 ms after a frame is first seen (retried until
-        //     the frame actually has a document-area child),
+        //   embed ~50 ms after a frame is first seen (retried until
+        //     the frame actually has a document-area child; v2.3.3
+        //     moved the first attempt from +300 ms to +50 ms — the
+        //     HasLargeDirectChild gate + retries already protect
+        //     against embedding too early, and the +300 ms head start
+        //     made the bar appear ~3 s after launch in the user's
+        //     ribbon.log, which read as "the bar comes and goes"),
         //   a second repaint +200 ms after each embed,
         //   a first-activation repaint +250 ms per frame,
         //   a new-document repaint +250 ms per new document key.
@@ -247,10 +252,36 @@ namespace OfficeTabsAddin
             try { docs = _adapter.GetDocuments(); }
             catch (Exception) { return; }
 
+            ReconcileStructure(docs);
+            RenderIfChanged(docs, force);
+        }
+
+        /// <summary>
+        /// v2.3.3: the LIGHT structural pass — frame resolution,
+        /// visibility, bar creation/disposal/maintenance — WITHOUT
+        /// the (comparatively heavy) tab-list render. Connect calls
+        /// this directly from the host-event handler, UNTHROTTLED:
+        /// frame and bar CREATION must never wait for the pulse
+        /// coalescing that throttles refreshes. The user's ribbon.log
+        /// showed the cost of the old arrangement: the WorkbookOpen
+        /// event fired before the engine started, and the already-open
+        /// document's frame was only picked up by a later throttled
+        /// pulse — "First frame seen" at +2559 ms, the bar visible
+        /// ~3.1 s after launch. Only RenderIfChanged stays throttled.
+        /// </summary>
+        public void ReconcileStructure()
+        {
+            List<DocItem> docs;
+            try { docs = _adapter.GetDocuments(); }
+            catch (Exception) { return; }
+            ReconcileStructure(docs);
+        }
+
+        private void ReconcileStructure(List<DocItem> docs)
+        {
             ResolveFrames(docs);
             ApplyVisibility(docs);
             ReconcileBars(docs);
-            RenderIfChanged(docs, force);
         }
 
         private IntPtr FrameOf(DocItem doc)
@@ -575,8 +606,13 @@ namespace OfficeTabsAddin
                 // NOT docked synchronously — docking inside the open/
                 // activate pulse shifts the document child before the
                 // host's first paint (the grey screen). The embed is
-                // queued ~300 ms out and retried until the frame has
-                // a document-area child; see TryDeferredEmbed.
+                // queued and retried until the frame has a
+                // document-area child; see TryDeferredEmbed.
+                // v2.3.3: the first attempt runs at +50 ms (was
+                // +300 ms) — the child gate + the 150 ms retry loop
+                // already keep us from embedding too early, and the
+                // target is a bar visible < 1 s after the frame
+                // exists (the user's log showed ~3.1 s).
                 var bar = new TabBarForm(this, frame);
                 _bars[frame] = bar;
                 var state = new FrameEmbedState
@@ -588,7 +624,7 @@ namespace OfficeTabsAddin
                 _embedStates[frame] = state;
                 RibbonLog.WriteTimed("Bar created, embed deferred, frame 0x" + frame.ToString("X"));
                 IntPtr captured = frame;
-                Defer(300, delegate { TryDeferredEmbed(captured); });
+                Defer(50, delegate { TryDeferredEmbed(captured); });
                 if (_visuals.Count > 0) bar.RenderTabs(_visuals);
             }
 
@@ -608,8 +644,9 @@ namespace OfficeTabsAddin
         }
 
         /// <summary>
-        /// The deferred embed itself. Runs ~300 ms after a frame's bar
-        /// was created; if the frame does not yet show a document-area
+        /// The deferred embed itself. First attempt ~50 ms after a
+        /// frame's bar was created (v2.3.3; was ~300 ms in v2.3.2);
+        /// if the frame does not yet show a document-area
         /// child (the host is still laying the window out), retries
         /// every ~150 ms up to ~20 attempts and then embeds anyway
         /// (best effort). After a successful embed the frame gets the
