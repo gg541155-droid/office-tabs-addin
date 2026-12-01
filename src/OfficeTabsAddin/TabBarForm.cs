@@ -1,4 +1,4 @@
-// TabBarForm.cs
+﻿// TabBarForm.cs
 // Original clean-room code for the "Office Tabs" add-in.
 //
 // The tab bar form — v2.3.1 PER-FRAME VIEW.
@@ -192,7 +192,7 @@ namespace OfficeTabsAddin
             if (Height != needed) Height = needed;
             // Re-attach so EmbeddedDock re-shifts THIS frame's document
             // area by the new height.
-            if (_mode == DockMode.Embedded) DetachDock();
+            if (_mode == DockMode.Embedded) DetachDock("strip height changed to " + needed);
         }
 
         public void ApplyStripSettings()
@@ -245,7 +245,7 @@ namespace OfficeTabsAddin
         /// <summary>Settings changed: re-dock with the new height/placement on the next maintain.</summary>
         public void Redock()
         {
-            if (_mode == DockMode.Embedded) DetachDock();
+            if (_mode == DockMode.Embedded) DetachDock("settings re-dock (ApplySettings)");
         }
 
         /// <summary>
@@ -257,7 +257,7 @@ namespace OfficeTabsAddin
         public void DisposeBar()
         {
             try { _strip.StopAnimation(); } catch (Exception) { /* shutting down anyway */ }
-            DetachDock();
+            DetachDock("bar disposed by coordinator");
             try { Close(); } catch (Exception) { /* frame may already be gone */ }
             try { Dispose(); } catch (Exception) { /* shutting down anyway */ }
         }
@@ -266,7 +266,7 @@ namespace OfficeTabsAddin
         {
             // Never leave THIS frame with shifted children behind.
             try { _strip.StopAnimation(); } catch (Exception) { /* shutting down anyway */ }
-            DetachDock();
+            DetachDock("form closed");
             base.OnFormClosed(e);
         }
 
@@ -689,6 +689,11 @@ namespace OfficeTabsAddin
             }
             if (TryAttachEmbedded())
             {
+                if (_embedRetries > 0)
+                {
+                    RibbonLog.Write("Embed succeeded after " + _embedRetries
+                        + " postponed attempt(s), frame 0x" + _frame.ToString("X"));
+                }
                 _embedRetries = 0;
                 PositionEmbedded();
                 TabBarCoordinator.ForceRepaint(_frame);
@@ -863,9 +868,14 @@ namespace OfficeTabsAddin
             }
         }
 
-        private void DetachDock()
+        private void DetachDock(string reason)
         {
             if (_mode != DockMode.Embedded) return;
+            // v2.5.3: always say WHY the bar left its frame. Before this,
+            // a detach wrote no line at all, so the log could not prove
+            // what sent an embedded bar back to the embed-retry loop
+            // (live log 1 Dec 14:27: two frames postponed with no cause).
+            RibbonLog.Write("Bar detached (" + reason + "), frame 0x" + _frame.ToString("X"));
             try { _strip.StopAnimation(); } catch (Exception) { /* shutting down anyway */ }
             try
             {
