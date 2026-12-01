@@ -452,13 +452,14 @@ namespace OfficeTabsAddin
         }
 
         /// <summary>Re-shows a frame ONLY if we hid it. activate=true is for the switch fast path.</summary>
-        private void ShowFrame(IntPtr frame, bool activate)
+        private bool ShowFrame(IntPtr frame, bool activate)
         {
-            if (frame == IntPtr.Zero) return;
-            if (!_hiddenFrames.Remove(frame)) return;
-            if (!FrameNative.IsWindow(frame)) return;
+            if (frame == IntPtr.Zero) return false;
+            if (!_hiddenFrames.Remove(frame)) return false;
+            if (!FrameNative.IsWindow(frame)) return false;
             FrameNative.ShowWindow(frame, activate ? FrameNative.SW_SHOW : FrameNative.SW_SHOWNA);
             ForceRepaint(frame);
+            return true;
         }
 
         /// <summary>Restores EVERY frame we hid (shutdown / disconnect / bar hidden). Never leaves one behind.</summary>
@@ -692,11 +693,20 @@ namespace OfficeTabsAddin
         /// bar is not window-visible (and no embed is pending for it),
         /// re-dock/re-show it and repaint the frame.
         /// </summary>
+        /// <summary>v2.3.9: ~40 ms guard for the ACTIVE frame only (see EmbeddedDock.QuickDeviationCheck).</summary>
+        public void FastGuard()
+        {
+            if (_activeFrame == IntPtr.Zero) return;
+            TabBarForm bar;
+            if (_bars.TryGetValue(_activeFrame, out bar)) bar.FastGuard();
+        }
+
         private void SelfHealActiveBar()
         {
             if (_activeFrame == IntPtr.Zero) return;
             if (!FrameNative.IsWindow(_activeFrame)) return;
             if (!FrameNative.IsWindowVisible(_activeFrame)) return;
+            if (EmbeddedDock.IsMinimized(_activeFrame)) return;   // v2.4.8: nothing to heal while minimized
 
             TabBarForm bar;
             if (!_bars.TryGetValue(_activeFrame, out bar)) return;
@@ -705,6 +715,8 @@ namespace OfficeTabsAddin
 
             if (!bar.IsBarVisible)
             {
+                // v2.4.2: not while the host is in Backstage / a transient state without its ribbon.
+                if (!EmbeddedDock.HasVisibleTopDocked(_activeFrame, bar.Handle)) return;
                 RibbonLog.Write("Bar self-heal: active frame's bar was not visible — re-docking, frame 0x"
                     + _activeFrame.ToString("X"));
                 try { bar.EnsureDocked(); }
@@ -924,7 +936,10 @@ namespace OfficeTabsAddin
 
             if (target != IntPtr.Zero)
             {
-                ShowFrame(target, true);
+                // v2.3.4: ShowFrame already repaints a frame it re-shows;
+                // repaint again at the end only when it did not (a
+                // second synchronous full repaint was pure switch lag).
+                bool repainted = ShowFrame(target, true);
                 _adapter.Activate(doc);
 
                 if (previous != IntPtr.Zero && previous != target && FrameModeApplies)
@@ -935,7 +950,7 @@ namespace OfficeTabsAddin
                         HideFrame(previous);
                     }
                 }
-                ForceRepaint(target);
+                if (!repainted) ForceRepaint(target);
             }
             else
             {

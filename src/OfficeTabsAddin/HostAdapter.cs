@@ -498,6 +498,9 @@ namespace OfficeTabsAddin
             return FindTopLevelFrameByTitle(item.Title);
         }
 
+        // v2.3.4: resolved once (was a new Process object per lookup).
+        private static readonly uint HostPid = (uint)Process.GetCurrentProcess().Id;
+
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [DllImport("user32.dll")]
@@ -523,9 +526,7 @@ namespace OfficeTabsAddin
         public IntPtr FindTopLevelFrameByTitle(string docTitle)
         {
             if (string.IsNullOrEmpty(docTitle)) return IntPtr.Zero;
-            uint pid;
-            try { pid = (uint)Process.GetCurrentProcess().Id; }
-            catch (Exception) { return IntPtr.Zero; }
+            uint pid = HostPid;
 
             IntPtr found = IntPtr.Zero;
             int bestScore = 0;

@@ -46,7 +46,6 @@ namespace OfficeTabsAddin
 
         private readonly TabStripControl _strip;
         private readonly Button _menuButton;
-        private readonly Button _searchButton;
         private readonly EmbeddedDock _dock;
 
         private DockMode _mode = DockMode.None;
@@ -84,12 +83,13 @@ namespace OfficeTabsAddin
             StartPosition = FormStartPosition.Manual;
             Height = BarHeight;
             Width = 600;
-            BackColor = Color.FromArgb(231, 231, 231);
+            BackColor = Color.FromArgb(240, 240, 240);
             Font = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
 
             _currentBarHeight = _settings.Style == TabStyle.Classic ? 28 : 36;
 
             _strip = new TabStripControl();
+            _strip.HostAccent = AccentFor(_adapter.Kind);
             _strip.Dock = DockStyle.Fill;
             _strip.TabActivated += delegate (DocItem doc) { _coord.ActivateDocument(doc); };
             _strip.TabCloseRequested += delegate (DocItem doc) { _coord.OnCloseRequested(doc); };
@@ -103,12 +103,28 @@ namespace OfficeTabsAddin
             Controls.Add(_strip);
 
             _menuButton = new Button();
-            _menuButton.Text = "≡";
+            _menuButton.Text = string.Empty;
             _menuButton.Dock = DockStyle.Right;
             _menuButton.Width = 34;
             _menuButton.FlatStyle = FlatStyle.Flat;
             _menuButton.FlatAppearance.BorderSize = 0;
-            _menuButton.Font = new Font("Segoe UI", 12f, FontStyle.Bold);
+            _menuButton.FlatAppearance.MouseOverBackColor = Color.FromArgb(230, 230, 230);
+            _menuButton.FlatAppearance.MouseDownBackColor = Color.FromArgb(222, 222, 222);
+            _menuButton.BackColor = Color.FromArgb(240, 240, 240);
+            _menuButton.TabStop = false;
+            _menuButton.Cursor = Cursors.Hand;
+            // v2.4: three accent-coloured bars (reference "hamburger"), drawn by hand.
+            _menuButton.Paint += delegate (object sender, PaintEventArgs pe)
+            {
+                pe.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+                using (var pen = new Pen(_strip.HostAccent, 2f))
+                {
+                    int cx = _menuButton.Width / 2;
+                    int cy = (_menuButton.Height - 1) / 2;
+                    for (int i = -1; i <= 1; i++)
+                        pe.Graphics.DrawLine(pen, cx - 9, cy + i * 6, cx + 9, cy + i * 6);
+                }
+            };
             // v2.2 live spec: the ☰ button opens the DOCUMENT LIST —
             // not a command menu. The command menu lives on right-click
             // of empty bar area only.
@@ -116,21 +132,20 @@ namespace OfficeTabsAddin
             Controls.Add(_menuButton);
             _menuButton.BringToFront();
 
-            // v2.3: tab search button at the FAR LEFT of the bar.
-            _searchButton = new Button();
-            _searchButton.Text = "🔍";
-            _searchButton.Dock = DockStyle.Left;
-            _searchButton.Width = 30;
-            _searchButton.FlatStyle = FlatStyle.Flat;
-            _searchButton.FlatAppearance.BorderSize = 0;
-            _searchButton.BackColor = BackColor;
-            _searchButton.Font = new Font("Segoe UI Symbol", 10f);
-            _searchButton.TabStop = false;
-            _searchButton.Click += delegate { ShowSearchPopup(); };
-            Controls.Add(_searchButton);
-            _searchButton.BringToFront();
+            // v2.4: the 🔍 tab-search button was removed (the ☰ document list covers it).
 
             ApplyStripSettings();
+        }
+
+        /// <summary>Host accent used for the bar outline and the ☰ glyph (Excel green, Word blue, PowerPoint orange).</summary>
+        private static Color AccentFor(HostKind kind)
+        {
+            switch (kind)
+            {
+                case HostKind.Word: return Color.FromArgb(43, 87, 154);
+                case HostKind.PowerPoint: return Color.FromArgb(196, 62, 28);
+                default: return Color.FromArgb(16, 124, 65);
+            }
         }
 
         /// <summary>The frame this bar belongs to (fixed for the bar's lifetime).</summary>
@@ -674,12 +689,109 @@ namespace OfficeTabsAddin
             }
             if (TryAttachEmbedded())
             {
+                _embedRetries = 0;
                 PositionEmbedded();
                 TabBarCoordinator.ForceRepaint(_frame);
                 return;
             }
+
+            // v2.5.2: a failed embed used to mean "floating strip for good".
+            // The floating strip is a separate top-level window drawn over the
+            // frame's TITLE BAR (the video: a second tab row above the ribbon
+            // tabs that never goes away while the real bar flickers below).
+            // Passing host states (minimized, no ribbon yet, Backstage) now
+            // postpone the embed — MaintainDock calls us again every pulse —
+            // and only a permanent failure, or ~2 minutes of retries, falls back.
+            if (_dock.AttachFailureIsTransient && _embedRetries < 120)
+            {
+                _embedRetries++;
+                try { if (Visible) Hide(); } catch (Exception) { }
+                if (_embedRetries == 1 || (_embedRetries % 20) == 0)
+                {
+                    RibbonLog.Write("Embed postponed (" + _dock.LastAttachFailure + "), frame 0x"
+                        + _frame.ToString("X") + "; retrying instead of the floating strip (#" + _embedRetries + ")");
+                }
+                return;
+            }
+            RibbonLog.Write("Bar fell back to the floating strip (" + _dock.LastAttachFailure
+                + "), frame 0x" + _frame.ToString("X"));
             _mode = DockMode.Floating;
             DockFloating();
+        }
+
+        private int _embedRetries;
+
+        /// <summary>v2.3.9: fast guard tick — runs the full upkeep only when the dock's cheap probe sees the host moved something.</summary>
+        public void FastGuard()
+        {
+            if (_mode != DockMode.Embedded) return;
+            if (_frame == IntPtr.Zero || !IsWindow(_frame)) return;
+            if (SyncBackstage()) return;
+            _dock.WatchFormulaBar();
+            if (!_dock.IsAttached || _dock.QuickDeviationCheck()) MaintainDock();
+        }
+
+        // v2.5.1: the bar used to stay on top of File > Print / Open
+        // (Backstage), covering the page title. Hide it while Backstage is
+        // open and show it again right after.
+        private bool _hiddenForBackstage;
+
+        private bool SyncBackstage()
+        {
+            bool bs = _dock.RefreshHostState(Handle);
+            if (bs)
+            {
+                if (!_hiddenForBackstage)
+                {
+                    _hiddenForBackstage = true;
+                    try { if (Visible) Hide(); } catch (Exception) { }
+                    RibbonLog.Write("Bar hidden while Backstage (File menu) is open, frame 0x" + _frame.ToString("X"));
+                }
+                return true;
+            }
+            if (_hiddenForBackstage)
+            {
+                _hiddenForBackstage = false;
+                try { PositionEmbedded(); } catch (Exception) { }
+                RibbonLog.Write("Bar shown again after Backstage, frame 0x" + _frame.ToString("X"));
+            }
+            return false;
+        }
+
+        // v2.4.5: a failed Reattach leaves the dock detached while this bar
+        // is still in Embedded mode; nothing ever re-attached it (live log
+        // 30 Nov: a frame's hooks vanished mid-session with no line, and the
+        // formula bar stayed hidden under the tab bar). Retry, throttled.
+        private int _recoverTick;
+        private int _recoverFails;
+
+        private void TryRecoverDock()
+        {
+            int now = Environment.TickCount;
+            if (_recoverTick != 0 && unchecked(now - _recoverTick) < 1500) return;
+            _recoverTick = now;
+            try
+            {
+                if (!IsWindowVisible(_frame) || IsIconic(_frame)) return;
+                if (_dock.Attach(_frame, BarHeight, Handle, _settings.Placement == BarPlacement.AboveRibbon))
+                {
+                    RibbonLog.Write("Dock: recovered frame 0x" + _frame.ToString("X")
+                        + " (re-attached after a failed re-layout, failed attempts=" + _recoverFails + ")");
+                    _recoverFails = 0;
+                    PositionEmbedded();
+                    TabBarCoordinator.ForceRepaint(_frame);
+                }
+                else
+                {
+                    _recoverFails++;
+                    if (_recoverFails == 1 || (_recoverFails % 20) == 0)
+                    {
+                        RibbonLog.Write("Dock: recovery attempt failed (#" + _recoverFails
+                            + "), frame 0x" + _frame.ToString("X") + " (" + _dock.LastAttachFailure + ")");
+                    }
+                }
+            }
+            catch (Exception) { /* next tick retries */ }
         }
 
         /// <summary>Per-pulse upkeep for this bar's dock (resize tracking / floating follow).</summary>
@@ -688,6 +800,12 @@ namespace OfficeTabsAddin
             if (_frame == IntPtr.Zero || !IsWindow(_frame)) return;
             if (_mode == DockMode.Embedded)
             {
+                if (!_dock.IsAttached)
+                {
+                    TryRecoverDock();
+                    return;
+                }
+                if (SyncBackstage()) return;
                 _dock.Maintain(Handle);
                 VerifyBarGeometry();
                 PositionEmbedded();

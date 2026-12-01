@@ -88,7 +88,7 @@ namespace OfficeTabsAddin
 
             var about = new Label
             {
-                Text = "Office Tabs v2.3.1 — original clean-room add-in. Browser-style tabs for Excel, Word and PowerPoint.",
+                Text = "Office Tabs v" + typeof(SettingsForm).Assembly.GetName().Version.ToString(3) + " — original clean-room add-in. Browser-style tabs for Excel, Word and PowerPoint.",
                 Left = 12,
                 Top = 456,
                 Width = 410,

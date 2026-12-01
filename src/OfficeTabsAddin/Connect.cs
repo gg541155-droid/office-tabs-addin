@@ -90,6 +90,24 @@ namespace OfficeTabsAddin
         private long _lastPulseMs = -100000;
         private bool _pulseTrailing;
         private Timer _trailingTimer;
+        private Timer _guardTimer; // v2.3.9 fast layout guard (~40 ms, active frame only)
+
+        // v2.4: WinEvent hook on window LOCATION changes in this process.
+        // The moment Excel moves its formula bar / sheet area (cell enters
+        // edit mode) the callback runs the cheap deviation probe and
+        // corrects it BEFORE the next paint (out-of-context events are
+        // delivered ahead of WM_PAINT), so the jump is not drawn at all.
+        private delegate void WinEventProc(IntPtr hook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
+            WinEventProc proc, uint idProcess, uint idThread, uint flags);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnhookWinEvent(IntPtr hook);
+
+        private IntPtr _locationHook = IntPtr.Zero;
+        private WinEventProc _locationProc;
         private Timer _startupTimer;
 
         // Low-level keyboard hook state (for Ctrl+Tab / Ctrl+Shift+Tab).
@@ -146,6 +164,8 @@ namespace OfficeTabsAddin
                 try { _bars.Shutdown(); } catch (Exception) { /* shutting down anyway */ }
                 _bars = null;
             }
+            // v2.4.3: no window subclass may outlive this DLL.
+            try { EmbeddedDock.UnhookAll(); } catch (Exception) { /* shutting down anyway */ }
             try { if (_adapter != null) _adapter.UnhideAll(); } catch (Exception) { /* shutting down anyway */ }
 
             if (_adapter != null)
@@ -485,6 +505,29 @@ namespace OfficeTabsAddin
             _timer.Tick += OnTimerTick;
             _timer.Start();
 
+            // v2.3.9: typing in a cell makes Excel re-lay out its formula
+            // bar (it jumps up under the tab bar). Host events do not
+            // fire for that, so the correction used to wait for the
+            // 1.5 s watchdog — the user filmed the formula bar "closing
+            // upward and coming back". A cheap probe every 40 ms fixes
+            // it within a frame or two.
+            _guardTimer = new Timer();
+            _guardTimer.Interval = 40;
+            _guardTimer.Tick += OnGuardTick;
+            _guardTimer.Start();
+
+            try
+            {
+                _locationProc = OnLocationChanged; // kept in a field: must outlive the hook
+                // EVENT_OBJECT_LOCATIONCHANGE = 0x800B, WINEVENT_OUTOFCONTEXT = 0.
+                _locationHook = SetWinEventHook(0x800B, 0x800B, IntPtr.Zero, _locationProc, HostPid, 0, 0);
+                RibbonLog.Write("Location hook: " + (_locationHook != IntPtr.Zero ? "installed" : "failed (timer guard only)"));
+            }
+            catch (Exception)
+            {
+                _locationHook = IntPtr.Zero;
+            }
+
             InstallKeyboardHook();
             RibbonLog.WriteTimed("Engine started (events=" + _eventsActive + ")");
 
@@ -591,6 +634,7 @@ namespace OfficeTabsAddin
             // the host goes away — frames first (v2.3.1), then the
             // legacy COM inner windows.
             try { if (_bars != null) _bars.UnhideAllFrames(); } catch (Exception) { /* shutting down anyway */ }
+            try { EmbeddedDock.UnhookAll(); } catch (Exception) { /* shutting down anyway */ }
             try { if (_adapter != null) _adapter.UnhideAll(); } catch (Exception) { /* shutting down anyway */ }
         }
 
@@ -612,9 +656,35 @@ namespace OfficeTabsAddin
             // creation/maintenance, no render) is light enough to run
             // unthrottled on every host event; the full refresh still
             // goes through RequestPulse as before.
-            try { if (_bars != null) _bars.ReconcileStructure(); }
+            // v2.3.4: when a full pulse may run right now, run ONLY that
+            // (it already includes the structural pass) instead of the
+            // structural pass followed by a second full enumeration of
+            // every document through late-bound COM. The separate light
+            // pass is kept only for the throttled case.
+            if (_bars == null || _adapter == null) return;
+            long nowMs = _clock.ElapsedMilliseconds;
+            if (nowMs - _lastPulseMs >= MinPulseIntervalMs(nowMs))
+            {
+                _pulseTrailing = false;
+                ExecutePulse();
+                return;
+            }
+            try { _bars.ReconcileStructure(); }
             catch (Exception) { /* A transient COM error must never crash the host. */ }
             RequestPulse();
+        }
+
+        private void OnLocationChanged(IntPtr hook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+        {
+            if (idObject != 0 || hwnd == IntPtr.Zero) return; // OBJID_WINDOW only (skips caret/cursor noise)
+            try { if (_bars != null) _bars.FastGuard(); }
+            catch (Exception) { /* never break the host UI thread */ }
+        }
+
+        private void OnGuardTick(object sender, EventArgs e)
+        {
+            try { if (_bars != null) _bars.FastGuard(); }
+            catch (Exception) { /* never break the host UI thread */ }
         }
 
         private void OnTimerTick(object sender, EventArgs e)
@@ -715,6 +785,19 @@ namespace OfficeTabsAddin
                 _timer.Dispose();
                 _timer = null;
             }
+            if (_locationHook != IntPtr.Zero)
+            {
+                try { UnhookWinEvent(_locationHook); } catch (Exception) { /* host going away */ }
+                _locationHook = IntPtr.Zero;
+                _locationProc = null;
+            }
+            if (_guardTimer != null)
+            {
+                _guardTimer.Stop();
+                _guardTimer.Tick -= OnGuardTick;
+                _guardTimer.Dispose();
+                _guardTimer = null;
+            }
             if (_trailingTimer != null)
             {
                 _trailingTimer.Stop();
@@ -795,6 +878,11 @@ namespace OfficeTabsAddin
         /// The LL hook sees keystrokes for the WHOLE system; only react
         /// when the foreground window belongs to this host process.
         /// </summary>
+        // v2.3.4: resolved ONCE. The LL hook runs on the host UI thread
+        // for EVERY keystroke in the system; allocating a Process object
+        // per key (v2.3.3) was a direct typing/switching slowdown.
+        private static readonly uint HostPid = (uint)Process.GetCurrentProcess().Id;
+
         private bool ForegroundIsHostProcess()
         {
             try
@@ -803,7 +891,7 @@ namespace OfficeTabsAddin
                 if (foreground == IntPtr.Zero) return false;
                 uint pid;
                 GetWindowThreadProcessId(foreground, out pid);
-                return pid != 0 && pid == (uint)Process.GetCurrentProcess().Id;
+                return pid != 0 && pid == HostPid;
             }
             catch (Exception) { return false; }
         }
@@ -949,7 +1037,8 @@ namespace OfficeTabsAddin
                 System.IO.Directory.CreateDirectory(dir);
                 System.IO.File.AppendAllText(
                     System.IO.Path.Combine(dir, "ribbon.log"),
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + message + Environment.NewLine);
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + message + Environment.NewLine,
+                    System.Text.Encoding.UTF8);
             }
             catch (Exception)
             {

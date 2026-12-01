@@ -97,6 +97,36 @@ namespace OfficeTabsAddin
             set { _shape = value; Invalidate(); }
         }
 
+        /// <summary>The host application's accent colour (Excel green / Word blue / PowerPoint orange). Drives the outline and menu glyph of the Imitate-Edge look.</summary>
+        public Color HostAccent { get; set; }
+
+        /// <summary>
+        /// v2.4 "Imitate Edge" look, measured from the reference
+        /// screenshots: #F0F0F0 bar, #E6E6E6 active tab with a 1 px
+        /// accent-tinted outline, 6 px rounded top corners and concave
+        /// 6 px flares into the baseline, bold #303030 title centred
+        /// in the tab, thin grey close x, white outlined "+" button.
+        /// New style + Rounded shape (the default).
+        /// </summary>
+        private bool Imitate { get { return !Classic && _shape == TabShape.Rounded; } }
+
+        private static readonly Color BarGrey = Color.FromArgb(240, 240, 240);
+        private static readonly Color ActiveFill = Color.FromArgb(230, 230, 230);
+
+        private Color OutlineColor
+        {
+            get
+            {
+                // The reference outline (152,195,171) is the Excel green
+                // at 39 % over the bar grey; the same blend per host.
+                Color a = HostAccent.IsEmpty ? Color.FromArgb(16, 124, 65) : HostAccent;
+                return Color.FromArgb(
+                    (int)(240 + (a.R - 240) * 0.39),
+                    (int)(240 + (a.G - 240) * 0.39),
+                    (int)(240 + (a.B - 240) * 0.39));
+            }
+        }
+
         /// <summary>Total height the strip needs with the current tabs (grows in MultiLine mode).</summary>
         public int NeededHeight { get; private set; }
 
@@ -143,7 +173,7 @@ namespace OfficeTabsAddin
         /// </summary>
         private int Overlap
         {
-            get { return _shape == TabShape.Rounded ? -3 : 6; }
+            get { return _shape == TabShape.Rounded ? (Imitate ? -6 : -3) : 6; }
         }
 
         private List<TabVisual> _tabs = new List<TabVisual>();
@@ -245,7 +275,8 @@ namespace OfficeTabsAddin
             DragEnabled = true;
             NormalTabColor = Color.Empty;
             NeededHeight = StripHeight;
-            BackColor = Color.FromArgb(231, 231, 231);
+            BackColor = Color.FromArgb(240, 240, 240);
+            HostAccent = Color.FromArgb(16, 124, 65);
             Font = new Font("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
         }
 
@@ -343,7 +374,7 @@ namespace OfficeTabsAddin
             bool activeChanged = prevActiveKey != null && newActiveKey != null
                 && !string.Equals(prevActiveKey, newActiveKey, StringComparison.OrdinalIgnoreCase);
 
-            if (activeChanged && !prevActiveRect.IsEmpty && !newActiveRect.IsEmpty && IsHandleCreated && Visible)
+            if (activeChanged && !Imitate && !prevActiveRect.IsEmpty && !newActiveRect.IsEmpty && IsHandleCreated && Visible)
             {
                 StartAnimation(prevActiveRect, newActiveRect);
             }
@@ -412,7 +443,7 @@ namespace OfficeTabsAddin
 
         private int TopPad
         {
-            get { return Classic ? 2 : 3; }
+            get { return (Classic || Imitate) ? 2 : 3; }
         }
 
         private void BuildLayout()
@@ -463,7 +494,7 @@ namespace OfficeTabsAddin
                 }
             }
 
-            int x = 4;
+            int x = Imitate ? 10 : 4;
             int row = 0;
             for (int i = 0; i < _tabs.Count; i++)
             {
@@ -494,7 +525,9 @@ namespace OfficeTabsAddin
 
             _regions.Add(new HitRegion
             {
-                Bounds = new Rectangle(x + 2, topPad + row * rowHeight, PlusWidth, rowHeight),
+                Bounds = Imitate
+                    ? new Rectangle(x + 2, topPad + row * rowHeight + 8, 24, 19)
+                    : new Rectangle(x + 2, topPad + row * rowHeight, PlusWidth, rowHeight),
                 TabIndex = -1,
                 IsClose = false,
                 IsPlus = true
@@ -513,6 +546,8 @@ namespace OfficeTabsAddin
             // v2.3: pinned tabs are compact — icon + close box only.
             if (tab.Pinned) return 44;
             if (FixedTabWidth > 0) return Math.Max(60, FixedTabWidth);
+            // v2.4: the reference's default tab width is 300 px (shrinks only when the row is full).
+            if (Imitate) return 300;
             string title = DisplayTitle(tab);
             Font measureFont = (BoldActive && tab.Doc != null && tab.Doc.IsActive) ? BoldVariant : Font;
             int textWidth = TextRenderer.MeasureText(title ?? string.Empty, measureFont).Width;
@@ -522,8 +557,11 @@ namespace OfficeTabsAddin
             return Math.Max(TabMinWidth, Math.Min(_maxTabWidth, width));
         }
 
-        private static Rectangle CloseRect(Rectangle tabRect)
+        private Rectangle CloseRect(Rectangle tabRect)
         {
+            // v2.4: in the reference photo the x sits ~19 px (at 300 px tab width) from the tab's right edge.
+            if (Imitate)
+                return new Rectangle(tabRect.Right - CloseSize - 11, tabRect.Top + (tabRect.Height - CloseSize) / 2, CloseSize, CloseSize);
             return new Rectangle(tabRect.Right - CloseSize - 8, tabRect.Top + (tabRect.Height - CloseSize) / 2, CloseSize, CloseSize);
         }
 
@@ -539,7 +577,15 @@ namespace OfficeTabsAddin
             g.Clear(BackColor);
 
             // Baseline under the tabs.
-            g.DrawLine(_penBaseline, 0, Height - 1, Width, Height - 1);
+            if (Imitate)
+            {
+                using (var basePen = new Pen(OutlineColor, 1f))
+                    g.DrawLine(basePen, 0, Height - 0.5f, Width, Height - 0.5f);
+            }
+            else
+            {
+                g.DrawLine(_penBaseline, 0, Height - 1, Width, Height - 1);
+            }
 
             // Group label chips first (they sit behind the tab row baseline).
             foreach (HitRegion region in _regions)
@@ -619,6 +665,11 @@ namespace OfficeTabsAddin
             }
 
             bool active = tab.Doc != null && tab.Doc.IsActive;
+            if (Imitate)
+            {
+                DrawTabImitate(g, rect, tab, active);
+                return;
+            }
             Color accent = (active && SelectedTabColor != Color.Empty) ? SelectedTabColor : EffectiveAccent(tab);
 
             // v2.3: accent-tinted fills only when colour is actually in
@@ -727,10 +778,112 @@ namespace OfficeTabsAddin
             {
                 if (!region.IsPlus) continue;
                 Rectangle r = region.Bounds;
+                if (Imitate)
+                {
+                    DrawPlusImitate(g, r);
+                    continue;
+                }
                 int cx = r.Left + r.Width / 2;
                 int cy = r.Top + r.Height / 2;
                 g.DrawLine(_penPlus, cx - 6, cy, cx + 6, cy);
                 g.DrawLine(_penPlus, cx, cy - 6, cx, cy + 6);
+            }
+        }
+
+        /// <summary>v2.4: the reference "Imitate Edge" tab (see the Imitate property).</summary>
+        private void DrawTabImitate(Graphics g, Rectangle rect, TabVisual tab, bool active)
+        {
+            float R = 6f;
+            float B = Height - 0.5f;          // baseline pixel row (crisp 1 px line)
+            float x0 = rect.Left + 0.5f;
+            float x1 = rect.Right - 0.5f;
+            float top = rect.Top + 0.5f;
+
+            if (active)
+            {
+                using (var open = new GraphicsPath())
+                {
+                    open.AddArc(x0 - 2 * R, B - 2 * R, 2 * R, 2 * R, 90, -90);   // concave flare, left
+                    open.AddLine(x0, B - R, x0, top + R);
+                    open.AddArc(x0, top, 2 * R, 2 * R, 180, 90);                  // top-left corner
+                    open.AddLine(x0 + R, top, x1 - R, top);
+                    open.AddArc(x1 - 2 * R, top, 2 * R, 2 * R, 270, 90);          // top-right corner
+                    open.AddLine(x1, top + R, x1, B - R);
+                    open.AddArc(x1, B - 2 * R, 2 * R, 2 * R, 180, -90);           // concave flare, right
+
+                    using (var fillPath = (GraphicsPath)open.Clone())
+                    {
+                        fillPath.AddLine(x1 + R, B, x1 + R, Height);
+                        fillPath.AddLine(x1 + R, Height, x0 - R, Height);
+                        fillPath.CloseFigure();
+                        using (var brush = new SolidBrush(ActiveFill))
+                            g.FillPath(brush, fillPath);
+                    }
+                    using (var pen = new Pen(OutlineColor, 1f))
+                        g.DrawPath(pen, open);
+                }
+            }
+
+            int textBottom = (int)B;
+            Color textColor = active ? Color.FromArgb(48, 48, 48) : Color.FromArgb(70, 70, 70);
+
+            if (!tab.Pinned)
+            {
+                int lockW = tab.Locked ? 16 : 0;
+                var textRect = new Rectangle(rect.Left + 24, rect.Top, Math.Max(0, rect.Width - 24 - 42 - lockW), textBottom - rect.Top);
+                TextRenderer.DrawText(g, DisplayTitle(tab), (active && BoldActive) ? BoldVariant : Font, textRect, textColor,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+            }
+            else
+            {
+                string title = tab.Doc != null ? tab.Doc.Title : string.Empty;
+                string letter = string.IsNullOrEmpty(title) ? "?" : title.Substring(0, 1).ToUpperInvariant();
+                var letterRect = new Rectangle(rect.Left + 4, rect.Top, Math.Max(0, rect.Width - 8 - CloseSize), textBottom - rect.Top);
+                TextRenderer.DrawText(g, letter, BoldVariant, letterRect, textColor,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+
+            if (tab.Locked && !tab.Pinned)
+            {
+                int lockCx = rect.Right - CloseSize - 18;
+                int lockCy = rect.Top + (textBottom - rect.Top) / 2;
+                g.DrawArc(_penLock, lockCx - 3, lockCy - 7, 6, 7, 180, 180);
+                g.FillRectangle(_brushLock, lockCx - 5, lockCy - 1, 10, 8);
+            }
+
+            Rectangle close = CloseRect(rect);
+            int cpad = 4;
+            using (var pen = new Pen(Color.FromArgb(105, 105, 105), 1.2f))
+            {
+                g.DrawLine(pen, close.Left + cpad, close.Top + cpad, close.Right - cpad, close.Bottom - cpad);
+                g.DrawLine(pen, close.Right - cpad, close.Top + cpad, close.Left + cpad, close.Bottom - cpad);
+            }
+        }
+
+        /// <summary>v2.4: white outlined button with a hollow plus (reference "+").</summary>
+        private void DrawPlusImitate(Graphics g, Rectangle r)
+        {
+            var btn = new Rectangle(r.Left, r.Top, 23, 17);
+            using (GraphicsPath path = RoundedRect(btn, 3))
+            using (var fill = new SolidBrush(Color.White))
+            using (var border = new Pen(Color.FromArgb(165, 182, 199), 1f))
+            {
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+            float cx = btn.Left + btn.Width / 2f, cy = btn.Top + btn.Height / 2f, arm = 5f, th = 2f;
+            PointF[] pts =
+            {
+                new PointF(cx - th, cy - arm), new PointF(cx + th, cy - arm), new PointF(cx + th, cy - th),
+                new PointF(cx + arm, cy - th), new PointF(cx + arm, cy + th), new PointF(cx + th, cy + th),
+                new PointF(cx + th, cy + arm), new PointF(cx - th, cy + arm), new PointF(cx - th, cy + th),
+                new PointF(cx - arm, cy + th), new PointF(cx - arm, cy - th), new PointF(cx - th, cy - th)
+            };
+            using (var iconFill = new SolidBrush(Color.White))
+            using (var iconPen = new Pen(Color.FromArgb(48, 48, 48), 1f))
+            {
+                g.FillPolygon(iconFill, pts);
+                g.DrawPolygon(iconPen, pts);
             }
         }
 
