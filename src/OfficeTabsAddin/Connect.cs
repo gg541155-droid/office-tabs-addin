@@ -127,7 +127,7 @@ namespace OfficeTabsAddin
             // v2.3.2 timing log: the clock starts here; every lifecycle
             // entry until the first embed is [+ms]-prefixed.
             RibbonLog.ResetClock();
-            RibbonLog.WriteTimed("OnConnection start");
+            RibbonLog.WriteTimed("OnConnection start, addin v" + System.Reflection.Assembly.GetExecutingAssembly().GetName().Version);
             _clock.Restart();
 
             _application = application;

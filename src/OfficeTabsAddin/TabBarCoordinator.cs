@@ -699,6 +699,10 @@ namespace OfficeTabsAddin
             if (_activeFrame == IntPtr.Zero) return;
             TabBarForm bar;
             if (_bars.TryGetValue(_activeFrame, out bar)) bar.FastGuard();
+            // v2.5.6: edit-state sampling must cover EVERY frame, not just
+            // the active one — during point mode the entry lives in the
+            // frame the user has already switched AWAY from.
+            foreach (TabBarForm b in _bars.Values) b.SampleEditGateOnly();
         }
 
         private void SelfHealActiveBar()
@@ -1602,7 +1606,7 @@ namespace OfficeTabsAddin
             {
                 lock (_lock)
                 {
-                    bool on = (DateTime.UtcNow.Ticks - _lastEditTicks) < (TimeSpan.TicksPerMillisecond * 750);
+                    bool on = (DateTime.UtcNow.Ticks - _lastEditTicks) < (TimeSpan.TicksPerMillisecond * 1500);
                     if (!on) _loggedEngaged = false;
                     return on;
                 }

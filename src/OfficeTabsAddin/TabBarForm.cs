@@ -1111,22 +1111,84 @@ namespace OfficeTabsAddin
         [DllImport("user32.dll", SetLastError = true)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        // v2.5.6: the coordinator calls this for EVERY frame on its guard
+        // tick — during point mode the entry lives in the frame the user
+        // has already switched away from, so active-frame-only sampling
+        // (v2.5.5) released the gate mid-entry and never logged at all.
+        public void SampleEditGateOnly()
+        {
+            if (_frame == IntPtr.Zero || !IsWindow(_frame)) return;
+            SampleEditState();
+        }
+
+        private string _lastSampleSig;
+        private int _sampleCount;
+
+        // Three signals, any one means a formula entry is live:
+        //  1) keyboard focus in the formula input (EXCEL<), the name box
+        //     (EXCEL;) or the in-cell editor (EDTBX)
+        //  2) a caret window exists in the host UI thread (text editing)
+        //  3) an in-cell edit control (EDTBX) exists under this frame —
+        //     this one persists for the WHOLE entry, even after the user
+        //     switches to another workbook to point and focus has moved on.
+        // The signature is logged whenever it changes, so the log shows
+        // exactly what the host looks like during an entry.
         private void SampleEditState()
         {
             try
             {
+                string focusCls = "";
+                bool caret = false;
                 uint pid;
                 uint tid = GetWindowThreadProcessId(_frame, out pid);
-                if (tid == 0) return;
-                GUITHREADINFO gui = new GUITHREADINFO();
-                gui.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
-                if (!GetGUIThreadInfo(tid, ref gui) || gui.hwndFocus == IntPtr.Zero) return;
-                var sb = new StringBuilder(32);
-                if (GetClassName(gui.hwndFocus, sb, sb.Capacity) <= 0) return;
-                string cls = sb.ToString();
-                EditGate.NoteSample(cls == "EXCEL<" || cls == "EXCEL;" || cls == "EDTBX");
+                if (tid != 0)
+                {
+                    GUITHREADINFO gui = new GUITHREADINFO();
+                    gui.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+                    if (GetGUIThreadInfo(tid, ref gui))
+                    {
+                        caret = gui.hwndCaret != IntPtr.Zero;
+                        if (gui.hwndFocus != IntPtr.Zero)
+                        {
+                            var sb = new StringBuilder(32);
+                            if (GetClassName(gui.hwndFocus, sb, sb.Capacity) > 0) focusCls = sb.ToString();
+                        }
+                    }
+                }
+                bool focusEdit = focusCls == "EXCEL<" || focusCls == "EXCEL;" || focusCls == "EDTBX";
+                bool edtb = false;
+                if ((++_sampleCount % 5) == 0 || focusEdit || caret) edtb = FrameHasEditControl();
+                bool editing = focusEdit || caret || edtb;
+                string sig = "focus=" + focusCls + " caret=" + (caret ? "1" : "0") + " edtb=" + (edtb ? "1" : "0");
+                if (sig != _lastSampleSig)
+                {
+                    _lastSampleSig = sig;
+                    RibbonLog.Write("Edit-guard sample: frame 0x" + _frame.ToString("X") + " " + sig + (editing ? " (EDITING)" : ""));
+                }
+                EditGate.NoteSample(editing);
             }
             catch (Exception) { }
+        }
+
+        private bool FrameHasEditControl()
+        {
+            bool found = false;
+            try
+            {
+                EnumChildWindows(_frame, delegate (IntPtr child, IntPtr lParam)
+                {
+                    var sb = new StringBuilder(16);
+                    if (GetClassName(child, sb, sb.Capacity) > 0 && sb.ToString() == "EDTBX") { found = true; return false; }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch (Exception) { }
+            return found;
         }
 
         [DllImport("user32.dll", SetLastError = true)]
