@@ -810,13 +810,46 @@ namespace OfficeTabsAddin
             catch (Exception) { /* next tick retries */ }
         }
 
+        private bool _correctionDeferred;
+
+        // True when this frame (or a window inside it) is in the foreground.
+        private bool FrameIsForeground()
+        {
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero) return false;
+                return fg == _frame || IsChild(_frame, fg);
+            }
+            catch (Exception) { return true; } // on doubt, behave as before
+        }
+
         /// <summary>Per-pulse upkeep for this bar's dock (resize tracking / floating follow).</summary>
         public void MaintainDock()
         {
             if (_frame == IntPtr.Zero || !IsWindow(_frame)) return;
             // v2.5.5: no shifting or repositioning at all while a formula
             // entry is live in the host — see EditGate.
-            if (EditGate.Active) return;
+            if (EditGate.Active)
+            {
+                // v2.5.7: remember that the host may have re-laid out this
+                // frame while we were hands-off — but do not snap the
+                // geometry back the moment the gate releases. The gate also
+                // engages on brief caret blips during ordinary navigation,
+                // and correcting on every release bounced the sheet area up
+                // and down and hid/showed the formula bar (the v2.5.6
+                // flicker). The correction is deferred until this frame is
+                // in the foreground, where it lands inside a natural redraw.
+                _correctionDeferred = true;
+                return;
+            }
+            if (_correctionDeferred)
+            {
+                if (!FrameIsForeground()) return; // stay deferred; frame not visible
+                _correctionDeferred = false;
+                RibbonLog.Write("Edit-guard: deferred geometry correction applied (frame now foreground), frame 0x" +
+                    _frame.ToString("X"));
+            }
             if (_mode == DockMode.Embedded)
             {
                 if (!_dock.IsAttached)
@@ -1082,6 +1115,9 @@ namespace OfficeTabsAddin
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
 
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
