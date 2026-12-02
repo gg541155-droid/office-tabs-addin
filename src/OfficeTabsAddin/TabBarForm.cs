@@ -709,6 +709,15 @@ namespace OfficeTabsAddin
             // and only a permanent failure, or ~2 minutes of retries, falls back.
             if (_dock.AttachFailureIsTransient && _embedRetries < 120)
             {
+                // v2.5.4 (merged from Claude's v2.5.3 fix): a frame the user is
+                // not looking at (inactive tab, hidden with SW_HIDE, or
+                // minimized) must not use up the retry budget — live log
+                // 1 Dec 14:27: an inactive frame hit #40 while hidden, and
+                // after ~120 pulses it would have fallen back to the floating
+                // strip for good. The count starts when the frame is on screen.
+                bool onScreen = false;
+                try { onScreen = IsWindowVisible(_frame) && !IsIconic(_frame); } catch (Exception) { }
+                if (!onScreen) return;
                 _embedRetries++;
                 try { if (Visible) Hide(); } catch (Exception) { }
                 if (_embedRetries == 1 || (_embedRetries % 20) == 0)

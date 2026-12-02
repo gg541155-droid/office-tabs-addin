@@ -39,5 +39,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: OfficeTabs-Setup
-          path: installer/Output/OfficeTabs-Setup-v2.5.3.exe
+          path: installer/Output/OfficeTabs-Setup-v2.5.4.exe
           if-no-files-found: error
