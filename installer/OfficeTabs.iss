@@ -1,4 +1,4 @@
-; Office Tabs v2.5.7 - proper Windows installer (Inno Setup)
+; Office Tabs v2.5.8 - proper Windows installer (Inno Setup)
 ; Installs the COM add-in machine-wide, registers it with RegAsm
 ; (both 64-bit and 32-bit views) and writes the per-user Office
 ; add-in keys for Word, Excel and PowerPoint. No Visual Studio needed.
@@ -6,17 +6,17 @@
 [Setup]
 AppId={{8F3A2C41-6D2B-4E57-9A1F-OT252SETUP}
 AppName=Office Tabs
-AppVersion=2.5.7
+AppVersion=2.5.8
 AppPublisher=haa
 DefaultDirName={autopf}\OfficeTabs
 DefaultGroupName=Office Tabs
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
-OutputBaseFilename=OfficeTabs-Setup-v2.5.7
+OutputBaseFilename=OfficeTabs-Setup-v2.5.8
 Compression=lzma2
 SolidCompression=yes
 CloseApplications=yes
-UninstallDisplayName=Office Tabs v2.5.7
+UninstallDisplayName=Office Tabs v2.5.8
 WizardStyle=modern
 
 [Files]

@@ -811,6 +811,9 @@ namespace OfficeTabsAddin
         }
 
         private bool _correctionDeferred;
+        private int _geoWarWindowStart;
+        private int _geoWarCount;
+        private bool _reembedRequested;
 
         // True when this frame (or a window inside it) is in the foreground.
         private bool FrameIsForeground()
@@ -852,6 +855,17 @@ namespace OfficeTabsAddin
             }
             if (_mode == DockMode.Embedded)
             {
+                if (_reembedRequested)
+                {
+                    // v2.5.8: VerifyBarGeometry detected a correction war.
+                    // One decisive rebuild from the host's current layout
+                    // replaces endless rect snapping (see VerifyBarGeometry).
+                    _reembedRequested = false;
+                    _geoWarCount = 0;
+                    _geoWarWindowStart = 0;
+                    DetachDock("geometry war self-heal (full re-embed)");
+                    return; // next pulse re-embeds via EnsureDocked
+                }
                 if (!_dock.IsAttached)
                 {
                     TryRecoverDock();
@@ -999,6 +1013,31 @@ namespace OfficeTabsAddin
                     deviated = true;
                 }
                 if (!deviated) return;
+
+                // v2.5.8 WAR-BREAKER: if the host keeps moving the bar
+                // (live log 2 Dec: 50 restorations in ~75 s after a
+                // Backstage visit, the tab strip visibly jumping the
+                // whole time), snapping the rect back forever IS the
+                // flicker. After 10 restorations inside 10 s, stop
+                // snapping and let MaintainDock do ONE full re-embed
+                // from the host's current layout instead.
+                int geoNow = Environment.TickCount;
+                if (_geoWarWindowStart == 0 || unchecked(geoNow - _geoWarWindowStart) > 10000)
+                {
+                    _geoWarWindowStart = geoNow;
+                    _geoWarCount = 0;
+                }
+                _geoWarCount++;
+                if (_geoWarCount > 10)
+                {
+                    if (!_reembedRequested)
+                    {
+                        _reembedRequested = true;
+                        RibbonLog.Write("Bar geometry: correction war detected (" + _geoWarCount
+                            + " restores in 10s) — requesting full re-embed, frame 0x" + _frame.ToString("X"));
+                    }
+                    return;
+                }
 
                 PositionEmbedded(); // restores position/size/visibility + re-records
 
