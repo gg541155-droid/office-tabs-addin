@@ -934,6 +934,23 @@ namespace OfficeTabsAddin
             catch (Exception) { target = IntPtr.Zero; }
             IntPtr previous = _activeFrame;
 
+            // v2.5.5: while Excel is building a formula (point mode), the
+            // normal switch machinery can cancel the entry — live test
+            // 2 Dec: cross-workbook links fail with the add-in on (with or
+            // without SingleWindow) and work the moment it is disabled.
+            // Quiet switch: plain Win32 show/activate of the target frame
+            // only — no COM activation, no hide, no repaint, no reconcile.
+            // The host's own activation events settle the bookkeeping on
+            // the first reconcile after the entry ends.
+            if (target != IntPtr.Zero && _adapter.Kind == HostKind.Excel && EditGate.Active)
+            {
+                _hiddenFrames.Remove(target);
+                FrameNative.ShowWindow(target, FrameNative.SW_SHOW);
+                _activeFrame = target;
+                RibbonLog.Write("Edit-guard: quiet switch (formula entry in progress), frame 0x" + target.ToString("X"));
+                return;
+            }
+
             if (target != IntPtr.Zero)
             {
                 // v2.3.4: ShowFrame already repaints a frame it re-shows;
@@ -1548,6 +1565,51 @@ namespace OfficeTabsAddin
     }
 
     /// <summary>Minimal user32 surface for frame-level window management (v2.3.1).</summary>
+    /// <summary>
+    /// v2.5.5: shared "the host is editing a formula" state. Tab bars sample
+    /// the Excel UI thread's focus window on their guard ticks (focus in the
+    /// formula input "EXCEL&lt;", the name box "EXCEL;" or the in-cell editor
+    /// "EDTBX" means an entry is in progress — including point mode, where
+    /// focus stays in the source frame's input line while the mouse points
+    /// into another workbook). While active, every piece of window machinery
+    /// in the add-in stands down: the WindowPos intercept passes host moves
+    /// through untouched, MaintainDock does no shifting, and tab switches
+    /// go quiet (see ActivateDocument).
+    /// </summary>
+    internal static class EditGate
+    {
+        private static readonly object _lock = new object();
+        private static long _lastEditTicks;
+        private static bool _loggedEngaged;
+
+        public static void NoteSample(bool editing)
+        {
+            if (!editing) return;
+            lock (_lock)
+            {
+                _lastEditTicks = DateTime.UtcNow.Ticks;
+                if (!_loggedEngaged)
+                {
+                    _loggedEngaged = true;
+                    RibbonLog.Write("Edit-guard: formula entry detected — window machinery standing down");
+                }
+            }
+        }
+
+        public static bool Active
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    bool on = (DateTime.UtcNow.Ticks - _lastEditTicks) < (TimeSpan.TicksPerMillisecond * 750);
+                    if (!on) _loggedEngaged = false;
+                    return on;
+                }
+            }
+        }
+    }
+
     internal static class FrameNative
     {
         public const int SW_HIDE = 0;

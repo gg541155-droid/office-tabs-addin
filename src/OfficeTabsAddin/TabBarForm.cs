@@ -31,6 +31,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 
 namespace OfficeTabsAddin
@@ -740,6 +741,7 @@ namespace OfficeTabsAddin
         {
             if (_mode != DockMode.Embedded) return;
             if (_frame == IntPtr.Zero || !IsWindow(_frame)) return;
+            SampleEditState();
             if (SyncBackstage()) return;
             _dock.WatchFormulaBar();
             if (!_dock.IsAttached || _dock.QuickDeviationCheck()) MaintainDock();
@@ -812,6 +814,9 @@ namespace OfficeTabsAddin
         public void MaintainDock()
         {
             if (_frame == IntPtr.Zero || !IsWindow(_frame)) return;
+            // v2.5.5: no shifting or repositioning at all while a formula
+            // entry is live in the host — see EditGate.
+            if (EditGate.Active) return;
             if (_mode == DockMode.Embedded)
             {
                 if (!_dock.IsAttached)
@@ -1080,6 +1085,49 @@ namespace OfficeTabsAddin
 
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        // v2.5.5: formula-entry sampling for the shared EditGate. While the
+        // user builds a formula, keyboard focus sits in the host UI thread's
+        // formula input (EXCEL<), name box (EXCEL;) or in-cell editor
+        // (EDTBX) — and it STAYS there during point mode, while the mouse
+        // points into another workbook. Any of those classes = entry live.
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GUITHREADINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public RECT rcCaret;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        private void SampleEditState()
+        {
+            try
+            {
+                uint pid;
+                uint tid = GetWindowThreadProcessId(_frame, out pid);
+                if (tid == 0) return;
+                GUITHREADINFO gui = new GUITHREADINFO();
+                gui.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+                if (!GetGUIThreadInfo(tid, ref gui) || gui.hwndFocus == IntPtr.Zero) return;
+                var sb = new StringBuilder(32);
+                if (GetClassName(gui.hwndFocus, sb, sb.Capacity) <= 0) return;
+                string cls = sb.ToString();
+                EditGate.NoteSample(cls == "EXCEL<" || cls == "EXCEL;" || cls == "EDTBX");
+            }
+            catch (Exception) { }
+        }
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,

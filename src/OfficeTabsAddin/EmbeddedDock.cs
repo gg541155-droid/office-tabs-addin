@@ -369,6 +369,9 @@ namespace OfficeTabsAddin
         /// </summary>
         private void RewriteWindowPos(IntPtr hwnd, IntPtr lParam)
         {
+            // v2.5.5: hands off host moves entirely while a formula entry
+            // is live — rewriting a move mid-entry can cancel it (see EditGate).
+            if (EditGate.Active) return;
             if (_bypass > 0 || !IsAttached || _aboveRibbon || _barHeight <= 0) return;
             ChildInfo c = null;
             foreach (ChildInfo d in _docChildren)
