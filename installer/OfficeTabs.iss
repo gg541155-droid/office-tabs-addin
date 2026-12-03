@@ -6,13 +6,13 @@
 [Setup]
 AppId={{8F3A2C41-6D2B-4E57-9A1F-OT252SETUP}
 AppName=Office Tabs
-AppVersion=2.5.8
+AppVersion=2.5.4
 AppPublisher=haa
 DefaultDirName={autopf}\OfficeTabs
 DefaultGroupName=Office Tabs
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
-OutputBaseFilename=OfficeTabs-Setup-v2.5.8
+OutputBaseFilename=OfficeTabs-Setup-v2.5.4
 Compression=lzma2
 SolidCompression=yes
 CloseApplications=yes

@@ -384,8 +384,30 @@ namespace OfficeTabsAddin
             }
         }
 
+        // v2.5.4: while a formula is being typed / pointed at in Excel the
+        // window machinery stands down. Live report (3 Dec): linking a cell
+        // from Hassan to Youns looped forever — a tab click did SW_SHOW target,
+        // a COM Activate that Excel rejects in edit mode, then SW_HIDE of the
+        // EDITING frame; the next pass saw the old document still active and
+        // flipped the frames back, every pulse, without ever completing.
+        private bool FormulaEntryActive(List<DocItem> docs)
+        {
+            if (_adapter.Kind != HostKind.Excel) return false;
+            IntPtr probe = _activeFrame;
+            if (probe == IntPtr.Zero)
+            {
+                foreach (DocItem d in docs)
+                {
+                    IntPtr f = FrameOf(d);
+                    if (f != IntPtr.Zero) { probe = f; break; }
+                }
+            }
+            return FormulaEntryGuard.IsEditing(probe);
+        }
+
         private void ApplyVisibility(List<DocItem> docs)
         {
+            if (FormulaEntryActive(docs)) return;   // v2.5.4: no hide / show passes mid-entry
             bool frameMode = FrameModeApplies;
             bool anyActive = docs.Any(d => d.IsActive);
 
@@ -699,10 +721,6 @@ namespace OfficeTabsAddin
             if (_activeFrame == IntPtr.Zero) return;
             TabBarForm bar;
             if (_bars.TryGetValue(_activeFrame, out bar)) bar.FastGuard();
-            // v2.5.6: edit-state sampling must cover EVERY frame, not just
-            // the active one — during point mode the entry lives in the
-            // frame the user has already switched AWAY from.
-            foreach (TabBarForm b in _bars.Values) b.SampleEditGateOnly();
         }
 
         private void SelfHealActiveBar()
@@ -938,20 +956,17 @@ namespace OfficeTabsAddin
             catch (Exception) { target = IntPtr.Zero; }
             IntPtr previous = _activeFrame;
 
-            // v2.5.5: while Excel is building a formula (point mode), the
-            // normal switch machinery can cancel the entry — live test
-            // 2 Dec: cross-workbook links fail with the add-in on (with or
-            // without SingleWindow) and work the moment it is disabled.
-            // Quiet switch: plain Win32 show/activate of the target frame
-            // only — no COM activation, no hide, no repaint, no reconcile.
-            // The host's own activation events settle the bookkeeping on
-            // the first reconcile after the entry ends.
-            if (target != IntPtr.Zero && _adapter.Kind == HostKind.Excel && EditGate.Active)
+            // v2.5.4: mid-formula tab click = native switch only: bring the
+            // target frame forward, keep the editing frame visible, skip the
+            // COM Activate (rejected in edit mode) — Excel itself then points
+            // at the other workbook and hands activation back on Enter.
+            if (target != IntPtr.Zero && _adapter.Kind == HostKind.Excel
+                && FormulaEntryGuard.IsEditing(target))
             {
-                _hiddenFrames.Remove(target);
-                FrameNative.ShowWindow(target, FrameNative.SW_SHOW);
-                _activeFrame = target;
-                RibbonLog.Write("Edit-guard: quiet switch (formula entry in progress), frame 0x" + target.ToString("X"));
+                try { ShowFrame(target, true); } catch (Exception) { }
+                try { FrameNative.SetForegroundWindow(target); } catch (Exception) { }
+                RibbonLog.Write("Formula entry: quiet switch to frame 0x" + target.ToString("X")
+                    + " (editing frame stays visible, no COM activation)");
                 return;
             }
 
@@ -1570,47 +1585,42 @@ namespace OfficeTabsAddin
 
     /// <summary>Minimal user32 surface for frame-level window management (v2.3.1).</summary>
     /// <summary>
-    /// v2.5.5: shared "the host is editing a formula" state. Tab bars sample
-    /// the Excel UI thread's focus window on their guard ticks (focus in the
-    /// formula input "EXCEL&lt;", the name box "EXCEL;" or the in-cell editor
-    /// "EDTBX" means an entry is in progress — including point mode, where
-    /// focus stays in the source frame's input line while the mouse points
-    /// into another workbook). While active, every piece of window machinery
-    /// in the add-in stands down: the WindowPos intercept passes host moves
-    /// through untouched, MaintainDock does no shifting, and tab switches
-    /// go quiet (see ActivateDocument).
+    /// v2.5.4: formula-entry state with a safety valve. Logs only the
+    /// TRANSITIONS (the 3 Dec log showed per-second sampling is noise) and
+    /// stops standing down after 60 s of continuous "editing" so a
+    /// misdetection can never freeze tab handling for good.
     /// </summary>
-    internal static class EditGate
+    internal static class FormulaEntryGuard
     {
-        private static readonly object _lock = new object();
-        private static long _lastEditTicks;
-        private static bool _loggedEngaged;
+        private static int _since;          // TickCount when this entry began, 0 = not editing
+        private static bool _expired;
 
-        public static void NoteSample(bool editing)
+        public static bool IsEditing(IntPtr anyFrame)
         {
-            if (!editing) return;
-            lock (_lock)
+            bool raw = FrameNative.IsExcelTextEntry(anyFrame);
+            int now = Environment.TickCount;
+            if (!raw)
             {
-                _lastEditTicks = DateTime.UtcNow.Ticks;
-                if (!_loggedEngaged)
+                if (_since != 0)
                 {
-                    _loggedEngaged = true;
-                    RibbonLog.Write("Edit-guard: formula entry detected — window machinery standing down");
+                    _since = 0;
+                    _expired = false;
+                    RibbonLog.Write("Formula entry ended; normal window handling resumed");
                 }
+                return false;
             }
-        }
-
-        public static bool Active
-        {
-            get
+            if (_since == 0)
             {
-                lock (_lock)
-                {
-                    bool on = (DateTime.UtcNow.Ticks - _lastEditTicks) < (TimeSpan.TicksPerMillisecond * 1500);
-                    if (!on) _loggedEngaged = false;
-                    return on;
-                }
+                _since = now == 0 ? 1 : now;
+                _expired = false;
+                RibbonLog.Write("Formula entry detected; window hiding/showing paused");
             }
+            if (!_expired && unchecked(now - _since) > 60000)
+            {
+                _expired = true;
+                RibbonLog.Write("Formula entry pause expired after 60 s; resuming window handling");
+            }
+            return !_expired;
         }
     }
 
@@ -1631,6 +1641,66 @@ namespace OfficeTabsAddin
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, int flags);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        // ---------------- v2.5.4: formula-entry probe ----------------
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GUITHREADINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public RECT rcCaret;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+        private static bool IsExcelClass(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            var sb = new System.Text.StringBuilder(64);
+            GetClassName(hwnd, sb, sb.Capacity);
+            string cls = sb.ToString();
+            return cls.StartsWith("EXCEL", StringComparison.Ordinal) || cls == "XLMAIN";
+        }
+
+        /// <summary>
+        /// True while Excel's UI thread owns a text caret inside one of its own
+        /// windows — i.e. a cell / formula is being typed or pointed at (the
+        /// caret is absent in plain navigation; confirmed by the 3 Dec log:
+        /// caret=0 browsing, caret=1 while entering a formula).
+        /// </summary>
+        public static bool IsExcelTextEntry(IntPtr anyFrame)
+        {
+            try
+            {
+                if (anyFrame == IntPtr.Zero || !IsWindow(anyFrame)) return false;
+                uint pid;
+                uint tid = GetWindowThreadProcessId(anyFrame, out pid);
+                if (tid == 0) return false;
+                var gi = new GUITHREADINFO();
+                gi.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+                if (!GetGUIThreadInfo(tid, ref gi)) return false;
+                if (gi.hwndCaret == IntPtr.Zero) return false;
+                return IsExcelClass(gi.hwndCaret) || IsExcelClass(gi.hwndFocus);
+            }
+            catch (Exception) { return false; }
+        }
 
         // ---------------- v2.3.2: deferred-embed readiness probe ----------------
 
