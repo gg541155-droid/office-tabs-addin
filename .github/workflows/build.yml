@@ -24,20 +24,3 @@ jobs:
           name: OfficeTabsAddin-Release
           path: src/OfficeTabsAddin/bin/Release/
           if-no-files-found: error
-
-      - name: Build installer (Inno Setup)
-        shell: pwsh
-        run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress
-          }
-          & $iscc installer\OfficeTabs.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload installer
-        uses: actions/upload-artifact@v4
-        with:
-          name: OfficeTabs-Setup
-          path: installer/Output/OfficeTabs-Setup-v2.5.8.exe
-          if-no-files-found: error

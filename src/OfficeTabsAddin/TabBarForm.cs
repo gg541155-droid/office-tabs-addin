@@ -1,4 +1,4 @@
-﻿// TabBarForm.cs
+// TabBarForm.cs
 // Original clean-room code for the "Office Tabs" add-in.
 //
 // The tab bar form — v2.3.1 PER-FRAME VIEW.
@@ -31,7 +31,6 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Windows.Forms;
 
 namespace OfficeTabsAddin
@@ -193,7 +192,7 @@ namespace OfficeTabsAddin
             if (Height != needed) Height = needed;
             // Re-attach so EmbeddedDock re-shifts THIS frame's document
             // area by the new height.
-            if (_mode == DockMode.Embedded) DetachDock("strip height changed to " + needed);
+            if (_mode == DockMode.Embedded) DetachDock();
         }
 
         public void ApplyStripSettings()
@@ -246,7 +245,7 @@ namespace OfficeTabsAddin
         /// <summary>Settings changed: re-dock with the new height/placement on the next maintain.</summary>
         public void Redock()
         {
-            if (_mode == DockMode.Embedded) DetachDock("settings re-dock (ApplySettings)");
+            if (_mode == DockMode.Embedded) DetachDock();
         }
 
         /// <summary>
@@ -258,7 +257,7 @@ namespace OfficeTabsAddin
         public void DisposeBar()
         {
             try { _strip.StopAnimation(); } catch (Exception) { /* shutting down anyway */ }
-            DetachDock("bar disposed by coordinator");
+            DetachDock();
             try { Close(); } catch (Exception) { /* frame may already be gone */ }
             try { Dispose(); } catch (Exception) { /* shutting down anyway */ }
         }
@@ -267,7 +266,7 @@ namespace OfficeTabsAddin
         {
             // Never leave THIS frame with shifted children behind.
             try { _strip.StopAnimation(); } catch (Exception) { /* shutting down anyway */ }
-            DetachDock("form closed");
+            DetachDock();
             base.OnFormClosed(e);
         }
 
@@ -690,11 +689,6 @@ namespace OfficeTabsAddin
             }
             if (TryAttachEmbedded())
             {
-                if (_embedRetries > 0)
-                {
-                    RibbonLog.Write("Embed succeeded after " + _embedRetries
-                        + " postponed attempt(s), frame 0x" + _frame.ToString("X"));
-                }
                 _embedRetries = 0;
                 PositionEmbedded();
                 TabBarCoordinator.ForceRepaint(_frame);
@@ -710,17 +704,16 @@ namespace OfficeTabsAddin
             // and only a permanent failure, or ~2 minutes of retries, falls back.
             if (_dock.AttachFailureIsTransient && _embedRetries < 120)
             {
-                // v2.5.4 (merged from Claude's v2.5.3 fix): a frame the user is
-                // not looking at (inactive tab, hidden with SW_HIDE, or
-                // minimized) must not use up the retry budget — live log
-                // 1 Dec 14:27: an inactive frame hit #40 while hidden, and
-                // after ~120 pulses it would have fallen back to the floating
-                // strip for good. The count starts when the frame is on screen.
+                try { if (Visible) Hide(); } catch (Exception) { }
+                // v2.5.3: a frame the user is not looking at (inactive tab,
+                // hidden with SW_HIDE, or minimized) must not use up the
+                // retry budget — live log 1 Dec 14:27: an inactive frame hit
+                // #40 while hidden, and after ~120 pulses it would have
+                // fallen back to the floating strip for good.
                 bool onScreen = false;
                 try { onScreen = IsWindowVisible(_frame) && !IsIconic(_frame); } catch (Exception) { }
                 if (!onScreen) return;
                 _embedRetries++;
-                try { if (Visible) Hide(); } catch (Exception) { }
                 if (_embedRetries == 1 || (_embedRetries % 20) == 0)
                 {
                     RibbonLog.Write("Embed postponed (" + _dock.LastAttachFailure + "), frame 0x"
@@ -741,7 +734,6 @@ namespace OfficeTabsAddin
         {
             if (_mode != DockMode.Embedded) return;
             if (_frame == IntPtr.Zero || !IsWindow(_frame)) return;
-            SampleEditState();
             if (SyncBackstage()) return;
             _dock.WatchFormulaBar();
             if (!_dock.IsAttached || _dock.QuickDeviationCheck()) MaintainDock();
@@ -810,62 +802,12 @@ namespace OfficeTabsAddin
             catch (Exception) { /* next tick retries */ }
         }
 
-        private bool _correctionDeferred;
-        private int _geoWarWindowStart;
-        private int _geoWarCount;
-        private bool _reembedRequested;
-
-        // True when this frame (or a window inside it) is in the foreground.
-        private bool FrameIsForeground()
-        {
-            try
-            {
-                IntPtr fg = GetForegroundWindow();
-                if (fg == IntPtr.Zero) return false;
-                return fg == _frame || IsChild(_frame, fg);
-            }
-            catch (Exception) { return true; } // on doubt, behave as before
-        }
-
         /// <summary>Per-pulse upkeep for this bar's dock (resize tracking / floating follow).</summary>
         public void MaintainDock()
         {
             if (_frame == IntPtr.Zero || !IsWindow(_frame)) return;
-            // v2.5.5: no shifting or repositioning at all while a formula
-            // entry is live in the host — see EditGate.
-            if (EditGate.Active)
-            {
-                // v2.5.7: remember that the host may have re-laid out this
-                // frame while we were hands-off — but do not snap the
-                // geometry back the moment the gate releases. The gate also
-                // engages on brief caret blips during ordinary navigation,
-                // and correcting on every release bounced the sheet area up
-                // and down and hid/showed the formula bar (the v2.5.6
-                // flicker). The correction is deferred until this frame is
-                // in the foreground, where it lands inside a natural redraw.
-                _correctionDeferred = true;
-                return;
-            }
-            if (_correctionDeferred)
-            {
-                if (!FrameIsForeground()) return; // stay deferred; frame not visible
-                _correctionDeferred = false;
-                RibbonLog.Write("Edit-guard: deferred geometry correction applied (frame now foreground), frame 0x" +
-                    _frame.ToString("X"));
-            }
             if (_mode == DockMode.Embedded)
             {
-                if (_reembedRequested)
-                {
-                    // v2.5.8: VerifyBarGeometry detected a correction war.
-                    // One decisive rebuild from the host's current layout
-                    // replaces endless rect snapping (see VerifyBarGeometry).
-                    _reembedRequested = false;
-                    _geoWarCount = 0;
-                    _geoWarWindowStart = 0;
-                    DetachDock("geometry war self-heal (full re-embed)");
-                    return; // next pulse re-embeds via EnsureDocked
-                }
                 if (!_dock.IsAttached)
                 {
                     TryRecoverDock();
@@ -929,14 +871,9 @@ namespace OfficeTabsAddin
             }
         }
 
-        private void DetachDock(string reason)
+        private void DetachDock()
         {
             if (_mode != DockMode.Embedded) return;
-            // v2.5.3: always say WHY the bar left its frame. Before this,
-            // a detach wrote no line at all, so the log could not prove
-            // what sent an embedded bar back to the embed-retry loop
-            // (live log 1 Dec 14:27: two frames postponed with no cause).
-            RibbonLog.Write("Bar detached (" + reason + "), frame 0x" + _frame.ToString("X"));
             try { _strip.StopAnimation(); } catch (Exception) { /* shutting down anyway */ }
             try
             {
@@ -1013,31 +950,6 @@ namespace OfficeTabsAddin
                     deviated = true;
                 }
                 if (!deviated) return;
-
-                // v2.5.8 WAR-BREAKER: if the host keeps moving the bar
-                // (live log 2 Dec: 50 restorations in ~75 s after a
-                // Backstage visit, the tab strip visibly jumping the
-                // whole time), snapping the rect back forever IS the
-                // flicker. After 10 restorations inside 10 s, stop
-                // snapping and let MaintainDock do ONE full re-embed
-                // from the host's current layout instead.
-                int geoNow = Environment.TickCount;
-                if (_geoWarWindowStart == 0 || unchecked(geoNow - _geoWarWindowStart) > 10000)
-                {
-                    _geoWarWindowStart = geoNow;
-                    _geoWarCount = 0;
-                }
-                _geoWarCount++;
-                if (_geoWarCount > 10)
-                {
-                    if (!_reembedRequested)
-                    {
-                        _reembedRequested = true;
-                        RibbonLog.Write("Bar geometry: correction war detected (" + _geoWarCount
-                            + " restores in 10s) — requesting full re-embed, frame 0x" + _frame.ToString("X"));
-                    }
-                    return;
-                }
 
                 PositionEmbedded(); // restores position/size/visibility + re-records
 
@@ -1156,115 +1068,7 @@ namespace OfficeTabsAddin
         private static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
-        private static extern bool IsChild(IntPtr hWndParent, IntPtr hWnd);
-
-        [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-        // v2.5.5: formula-entry sampling for the shared EditGate. While the
-        // user builds a formula, keyboard focus sits in the host UI thread's
-        // formula input (EXCEL<), name box (EXCEL;) or in-cell editor
-        // (EDTBX) — and it STAYS there during point mode, while the mouse
-        // points into another workbook. Any of those classes = entry live.
-        [StructLayout(LayoutKind.Sequential)]
-        private struct GUITHREADINFO
-        {
-            public int cbSize;
-            public int flags;
-            public IntPtr hwndActive;
-            public IntPtr hwndFocus;
-            public IntPtr hwndCapture;
-            public IntPtr hwndMenuOwner;
-            public IntPtr hwndMoveSize;
-            public IntPtr hwndCaret;
-            public RECT rcCaret;
-        }
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-
-        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-        [DllImport("user32.dll")]
-        private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-        // v2.5.6: the coordinator calls this for EVERY frame on its guard
-        // tick — during point mode the entry lives in the frame the user
-        // has already switched away from, so active-frame-only sampling
-        // (v2.5.5) released the gate mid-entry and never logged at all.
-        public void SampleEditGateOnly()
-        {
-            if (_frame == IntPtr.Zero || !IsWindow(_frame)) return;
-            SampleEditState();
-        }
-
-        private string _lastSampleSig;
-        private int _sampleCount;
-
-        // Three signals, any one means a formula entry is live:
-        //  1) keyboard focus in the formula input (EXCEL<), the name box
-        //     (EXCEL;) or the in-cell editor (EDTBX)
-        //  2) a caret window exists in the host UI thread (text editing)
-        //  3) an in-cell edit control (EDTBX) exists under this frame —
-        //     this one persists for the WHOLE entry, even after the user
-        //     switches to another workbook to point and focus has moved on.
-        // The signature is logged whenever it changes, so the log shows
-        // exactly what the host looks like during an entry.
-        private void SampleEditState()
-        {
-            try
-            {
-                string focusCls = "";
-                bool caret = false;
-                uint pid;
-                uint tid = GetWindowThreadProcessId(_frame, out pid);
-                if (tid != 0)
-                {
-                    GUITHREADINFO gui = new GUITHREADINFO();
-                    gui.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
-                    if (GetGUIThreadInfo(tid, ref gui))
-                    {
-                        caret = gui.hwndCaret != IntPtr.Zero;
-                        if (gui.hwndFocus != IntPtr.Zero)
-                        {
-                            var sb = new StringBuilder(32);
-                            if (GetClassName(gui.hwndFocus, sb, sb.Capacity) > 0) focusCls = sb.ToString();
-                        }
-                    }
-                }
-                bool focusEdit = focusCls == "EXCEL<" || focusCls == "EXCEL;" || focusCls == "EDTBX";
-                bool edtb = false;
-                if ((++_sampleCount % 5) == 0 || focusEdit || caret) edtb = FrameHasEditControl();
-                bool editing = focusEdit || caret || edtb;
-                string sig = "focus=" + focusCls + " caret=" + (caret ? "1" : "0") + " edtb=" + (edtb ? "1" : "0");
-                if (sig != _lastSampleSig)
-                {
-                    _lastSampleSig = sig;
-                    RibbonLog.Write("Edit-guard sample: frame 0x" + _frame.ToString("X") + " " + sig + (editing ? " (EDITING)" : ""));
-                }
-                EditGate.NoteSample(editing);
-            }
-            catch (Exception) { }
-        }
-
-        private bool FrameHasEditControl()
-        {
-            bool found = false;
-            try
-            {
-                EnumChildWindows(_frame, delegate (IntPtr child, IntPtr lParam)
-                {
-                    var sb = new StringBuilder(16);
-                    if (GetClassName(child, sb, sb.Capacity) > 0 && sb.ToString() == "EDTBX") { found = true; return false; }
-                    return true;
-                }, IntPtr.Zero);
-            }
-            catch (Exception) { }
-            return found;
-        }
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,

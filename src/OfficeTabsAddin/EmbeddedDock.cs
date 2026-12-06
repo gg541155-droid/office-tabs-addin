@@ -369,16 +369,6 @@ namespace OfficeTabsAddin
         /// </summary>
         private void RewriteWindowPos(IntPtr hwnd, IntPtr lParam)
         {
-            // v2.5.8: the intercept stays ON during formula entries. The
-            // v2.5.5 gate turned it off whenever the edit gate was active —
-            // but the gate is active for most of active work (caret blips
-            // plus the release grace), so Excel's re-layouts applied
-            // unshifted for long stretches and Maintain snapped them back
-            // on release: the v2.4.2 "tremor" returned (live video + log,
-            // 2 Dec). This rewrite only VETOES an un-shift move — it
-            // initiates no move, calls no COM, and keeps the status quo —
-            // while the entry protections that act (Maintain stand-down,
-            // the quiet switch) stay gated exactly as in v2.5.6/2.5.7.
             if (_bypass > 0 || !IsAttached || _aboveRibbon || _barHeight <= 0) return;
             ChildInfo c = null;
             foreach (ChildInfo d in _docChildren)
