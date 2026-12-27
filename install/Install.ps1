@@ -43,6 +43,28 @@ $regAsmCandidates = @(
     "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\RegAsm.exe"
 )
 
+# Remove stale per-version COM registrations (other versions / other install
+# folders, e.g. a separate installer under Program Files). For a weak-named
+# assembly the CLR does not use the version RegAsm wrote last: leftover higher
+# versions registered by another installer kept loading an OLD DLL (6 Dec:
+# registry held 2.5.6-2.5.8 -> Program Files while 2.5.5 was freshly built).
+try {
+    $ver = [System.Reflection.AssemblyName]::GetAssemblyName($DllPath).Version.ToString()
+    $clsid = "{540D1B64-046E-41C5-84C0-A5F1D0A3DAFF}"
+    foreach ($base in @("HKLM:\SOFTWARE\Classes\CLSID", "HKLM:\SOFTWARE\Classes\WOW6432Node\CLSID")) {
+        $k = "$base\$clsid\InprocServer32"
+        if (Test-Path $k) {
+            @(Get-ChildItem $k | Where-Object { $_.PSChildName -ne $ver }) | ForEach-Object {
+                $n = $_.PSChildName
+                Remove-Item -LiteralPath $_.PSPath -Recurse -Force
+                Write-Host "Removed stale COM registration $n"
+            }
+        }
+    }
+} catch {
+    Write-Warning "Could not clean old COM registrations: $($_.Exception.Message)"
+}
+
 $registered = $false
 foreach ($regAsm in $regAsmCandidates) {
     if (Test-Path $regAsm) {

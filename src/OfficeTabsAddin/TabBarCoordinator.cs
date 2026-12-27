@@ -73,6 +73,17 @@ namespace OfficeTabsAddin
         // hidden frame can never be orphaned by the add-in.
         private readonly HashSet<IntPtr> _hiddenFrames = new HashSet<IntPtr>();
 
+        // v2.5.11: frames whose TASKBAR BUTTON we removed with
+        // ITaskbarList.DeleteTab while the frame itself must stay
+        // visible (formula pointing keeps both frames shown, and a
+        // visible frame normally owns a taskbar button/thumbnail —
+        // the 27 Dec film: two Excel buttons flipping). Exactly one
+        // frame keeps its button: the active/foreground one (plus
+        // detached windows). Restored with AddTab when a frame
+        // becomes the kept one, on UnhideAllFrames and when
+        // single-window mode is off.
+        private readonly HashSet<IntPtr> _taskbarHidden = new HashSet<IntPtr>();
+
         // Legacy COM fallback bookkeeping (frameless documents only).
         private readonly Dictionary<string, bool> _comVisState =
             new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
@@ -346,6 +357,7 @@ namespace OfficeTabsAddin
                 }
             }
 
+            IntPtr prevActiveFrame = _activeFrame;
             DocItem active = docs.FirstOrDefault(d => d.IsActive);
             _activeFrame = active != null ? FrameOf(active) : IntPtr.Zero;
 
@@ -356,6 +368,12 @@ namespace OfficeTabsAddin
                 if (frame != IntPtr.Zero && _seenFrames.Add(frame))
                 {
                     RibbonLog.WriteTimed("First frame seen: 0x" + frame.ToString("X") + " (" + doc.Title + ")");
+                    // v2.5.8: a new document window opens cascaded / at its own
+                    // size: make it match the window the user was working in.
+                    if (prevActiveFrame != IntPtr.Zero && prevActiveFrame != frame
+                        && FrameNative.SyncPlacement(prevActiveFrame, frame))
+                        RibbonLog.Write("Window placement synced: new frame 0x" + frame.ToString("X")
+                            + " now matches 0x" + prevActiveFrame.ToString("X"));
                 }
             }
             _seenFrames.RemoveWhere(h => !FrameNative.IsWindow(h));
@@ -384,10 +402,77 @@ namespace OfficeTabsAddin
             }
         }
 
+        // v2.5.4: while a formula is being typed / pointed at in Excel the
+        // window machinery stands down. Live report (3 Dec): linking a cell
+        // from Hassan to Youns looped forever — a tab click did SW_SHOW target,
+        // a COM Activate that Excel rejects in edit mode, then SW_HIDE of the
+        // EDITING frame; the next pass saw the old document still active and
+        // flipped the frames back, every pulse, without ever completing.
+        private bool FormulaEntryActive(List<DocItem> docs)
+        {
+            if (_adapter.Kind != HostKind.Excel) return false;
+            IntPtr probe = _activeFrame;
+            if (probe == IntPtr.Zero)
+            {
+                foreach (DocItem d in docs)
+                {
+                    IntPtr f = FrameOf(d);
+                    if (f != IntPtr.Zero) { probe = f; break; }
+                }
+            }
+            bool editing = FormulaEntryGuard.IsEditing(probe);
+            // v2.5.11: settle window — after entry ends, wait for a
+            // short quiet gap before hide/show passes resume, so
+            // rapid detected/ended toggling (27 Dec log: transitions
+            // every few seconds) cannot churn frames. This only
+            // extends the stand-down; it never resumes earlier, so
+            // cross-workbook links (v2.5.5) cannot regress.
+            return editing || FormulaEntryGuard.JustEnded;
+        }
+
+        // v2.5.11: while formula entry pauses hide/show, the frames
+        // stay visible by design — but only the foreground (or a
+        // detached) frame may own a taskbar button. Taskbar-only
+        // pass: touches no visibility, activation or placement.
+        private void ApplyTaskbarOnly(List<DocItem> docs)
+        {
+            if (!FrameModeApplies) return;
+            foreach (DocItem doc in docs)
+            {
+                IntPtr frame = FrameOf(doc);
+                if (frame == IntPtr.Zero) continue;
+                if (_settings.IsDetached(doc.Key) || FrameNative.IsForegroundFrame(frame))
+                    RestoreTaskbarButton(frame);
+                else
+                    SuppressTaskbarButton(frame);
+            }
+            _taskbarHidden.RemoveWhere(h => !FrameNative.IsWindow(h));
+        }
+
         private void ApplyVisibility(List<DocItem> docs)
         {
+            if (FormulaEntryActive(docs))
+            {
+                ApplyTaskbarOnly(docs);   // v2.5.11: buttons only, no hide/show mid-entry
+                return;                   // v2.5.4: no hide / show passes mid-entry
+            }
             bool frameMode = FrameModeApplies;
             bool anyActive = docs.Any(d => d.IsActive);
+
+            // v2.5.7: the frame we are about to KEEP may be minimized (live
+            // check 9 Dec 09:48: hassan 2 visible+minimized, Hassan hidden by
+            // the pass that ended a pointing session -> the only window left
+            // was a taskbar icon, "Excel went down"). If the frame to keep is
+            // minimized, a visible, non-minimized frame (the one the user is
+            // looking at) must not be hidden.
+            bool keptIsMinimized = false;
+            foreach (DocItem d0 in docs)
+            {
+                if (!d0.IsActive) continue;
+                IntPtr f0 = FrameOf(d0);
+                if (f0 != IntPtr.Zero && FrameNative.IsWindow(f0) && FrameNative.IsIconic(f0)) keptIsMinimized = true;
+                break;
+            }
 
             foreach (DocItem doc in docs)
             {
@@ -407,13 +492,29 @@ namespace OfficeTabsAddin
                         // host states) hide nothing — a wrong hide here
                         // is exactly the "blank window" failure shape.
                         bool wantVisible = !anyActive || doc.IsActive || detached;
+                        // v2.5.11: one taskbar button. The kept frame
+                        // (active, detached, or — while none reports
+                        // active — the foreground one) keeps its
+                        // button; every other frame loses it even
+                        // while it must stay visible.
+                        bool keepButton = detached || doc.IsActive
+                            || (!anyActive && FrameNative.IsForegroundFrame(frame));
+                        if (keepButton) RestoreTaskbarButton(frame);
+                        else SuppressTaskbarButton(frame);
                         if (wantVisible) ShowFrame(frame, false);
+                        else if (keptIsMinimized && FrameNative.IsWindowVisible(frame) && !FrameNative.IsIconic(frame))
+                        {
+                            if (_keepVisibleLogged.Add(frame))
+                                RibbonLog.Write("Keeping frame 0x" + frame.ToString("X")
+                                    + " visible: the active document's frame is minimized, hiding this one would leave no window");
+                        }
                         else HideFrame(frame);
                     }
                     else
                     {
                         // Single-window off / PowerPoint: we never hide
                         // frames; restore any frame we hid earlier.
+                        RestoreTaskbarButton(frame);
                         ShowFrame(frame, false);
                     }
 
@@ -440,13 +541,50 @@ namespace OfficeTabsAddin
             // Forget frames that died while hidden (their document is
             // gone; in SDI hosts the frame dies with the document).
             _hiddenFrames.RemoveWhere(h => !FrameNative.IsWindow(h));
+            _taskbarHidden.RemoveWhere(h => !FrameNative.IsWindow(h));
         }
+
+        // v2.5.11: taskbar-button bookkeeping. DeleteTab removes the
+        // button/thumbnail without hiding the window; AddTab brings
+        // it back. Both are no-ops when already in that state.
+        private void SuppressTaskbarButton(IntPtr frame)
+        {
+            if (frame == IntPtr.Zero || !_taskbarHidden.Add(frame)) return;
+            if (FrameNative.IsWindow(frame) && TaskbarNative.DeleteTab(frame))
+                RibbonLog.Write("Taskbar button removed: frame 0x" + frame.ToString("X"));
+        }
+
+        private void RestoreTaskbarButton(IntPtr frame)
+        {
+            if (frame == IntPtr.Zero || !_taskbarHidden.Remove(frame)) return;
+            if (FrameNative.IsWindow(frame) && TaskbarNative.AddTab(frame))
+                RibbonLog.Write("Taskbar button restored: frame 0x" + frame.ToString("X"));
+        }
+
+        private readonly HashSet<IntPtr> _fgSkipLogged = new HashSet<IntPtr>();
+        private readonly HashSet<IntPtr> _keepVisibleLogged = new HashSet<IntPtr>();
 
         private void HideFrame(IntPtr frame)
         {
             if (frame == IntPtr.Zero || _hiddenFrames.Contains(frame)) return;
             if (!FrameNative.IsWindow(frame)) return;
             if (!FrameNative.IsWindowVisible(frame)) return;
+
+            // v2.5.5: never hide the window the user is working in. Live log
+            // 6 Dec 17:21: after the 60 s formula-entry pause expired, a stale
+            // "active document" from COM (Excel rejects COM in edit mode)
+            // made the pass hide the FOREGROUND frame — Excel vanished to the
+            // taskbar. The next pass hides it once the foreground has moved.
+            if (FrameNative.IsForegroundFrame(frame))
+            {
+                if (_fgSkipLogged.Add(frame))
+                    RibbonLog.Write("Hide skipped: frame 0x" + frame.ToString("X") + " is the foreground window");
+                return;
+            }
+
+            if (FormulaEntryGuard.Recent)
+                RibbonLog.Write("Hide frame 0x" + frame.ToString("X") + " (within 60 s of formula entry)");
+            SuppressTaskbarButton(frame);
             FrameNative.ShowWindow(frame, FrameNative.SW_HIDE);
             _hiddenFrames.Add(frame);
         }
@@ -457,6 +595,8 @@ namespace OfficeTabsAddin
             if (frame == IntPtr.Zero) return false;
             if (!_hiddenFrames.Remove(frame)) return false;
             if (!FrameNative.IsWindow(frame)) return false;
+            if (FormulaEntryGuard.Recent)
+                RibbonLog.Write("Show frame 0x" + frame.ToString("X") + " (within 60 s of formula entry)");
             FrameNative.ShowWindow(frame, activate ? FrameNative.SW_SHOW : FrameNative.SW_SHOWNA);
             ForceRepaint(frame);
             return true;
@@ -477,6 +617,11 @@ namespace OfficeTabsAddin
                 catch (Exception) { /* Host may already be gone. */ }
             }
             _hiddenFrames.Clear();
+            foreach (IntPtr frame in new List<IntPtr>(_taskbarHidden))
+            {
+                try { RestoreTaskbarButton(frame); }
+                catch (Exception) { /* Host may already be gone. */ }
+            }
         }
 
         /// <summary>
@@ -699,10 +844,6 @@ namespace OfficeTabsAddin
             if (_activeFrame == IntPtr.Zero) return;
             TabBarForm bar;
             if (_bars.TryGetValue(_activeFrame, out bar)) bar.FastGuard();
-            // v2.5.6: edit-state sampling must cover EVERY frame, not just
-            // the active one — during point mode the entry lives in the
-            // frame the user has already switched AWAY from.
-            foreach (TabBarForm b in _bars.Values) b.SampleEditGateOnly();
         }
 
         private void SelfHealActiveBar()
@@ -938,20 +1079,34 @@ namespace OfficeTabsAddin
             catch (Exception) { target = IntPtr.Zero; }
             IntPtr previous = _activeFrame;
 
-            // v2.5.5: while Excel is building a formula (point mode), the
-            // normal switch machinery can cancel the entry — live test
-            // 2 Dec: cross-workbook links fail with the add-in on (with or
-            // without SingleWindow) and work the moment it is disabled.
-            // Quiet switch: plain Win32 show/activate of the target frame
-            // only — no COM activation, no hide, no repaint, no reconcile.
-            // The host's own activation events settle the bookkeeping on
-            // the first reconcile after the entry ends.
-            if (target != IntPtr.Zero && _adapter.Kind == HostKind.Excel && EditGate.Active)
+            // v2.5.4: mid-formula tab click = native switch only: bring the
+            // target frame forward, keep the editing frame visible, skip the
+            // COM Activate (rejected in edit mode) — Excel itself then points
+            // at the other workbook and hands activation back on Enter.
+            if (target != IntPtr.Zero && _adapter.Kind == HostKind.Excel
+                && FormulaEntryGuard.IsEditing(target))
             {
-                _hiddenFrames.Remove(target);
-                FrameNative.ShowWindow(target, FrameNative.SW_SHOW);
-                _activeFrame = target;
-                RibbonLog.Write("Edit-guard: quiet switch (formula entry in progress), frame 0x" + target.ToString("X"));
+                try { ShowFrame(target, true); } catch (Exception) { }
+                // v2.5.11: both frames stay visible while pointing,
+                // but only the one in front owns a taskbar button.
+                RestoreTaskbarButton(target);
+                if (previous != IntPtr.Zero && previous != target)
+                {
+                    DocItem prevDoc = DocForFrame(previous);
+                    if (prevDoc == null || !_settings.IsDetached(prevDoc.Key))
+                        SuppressTaskbarButton(previous);
+                }
+                // v2.5.6: a minimized target stays minimized after SW_SHOW /
+                // SetForegroundWindow ("Excel went down to the taskbar").
+                try { if (FrameNative.IsIconic(target)) FrameNative.ShowWindow(target, FrameNative.SW_RESTORE); } catch (Exception) { }
+                if (FrameNative.SyncPlacement(previous, target))
+                    RibbonLog.Write("Window placement synced: frame 0x" + target.ToString("X") + " now matches 0x" + previous.ToString("X"));
+                try { FrameNative.SetForegroundWindow(target); } catch (Exception) { }
+                // v2.5.10: NO pointing session (v2.5.6-v2.5.9). It kept every
+                // frame visible for up to 5 minutes (3 taskbar buttons, windows
+                // piled up) and, with the alignment below, fought manual minimize.
+                RibbonLog.Write("Formula entry: quiet switch to frame 0x" + target.ToString("X")
+                    + " (editing frame 0x" + previous.ToString("X") + " stays visible, no COM activation)");
                 return;
             }
 
@@ -961,6 +1116,10 @@ namespace OfficeTabsAddin
                 // repaint again at the end only when it did not (a
                 // second synchronous full repaint was pure switch lag).
                 bool repainted = ShowFrame(target, true);
+                RestoreTaskbarButton(target);
+                // v2.5.7: an explicit tab click on a minimized frame restores it.
+                try { if (FrameNative.IsIconic(target)) FrameNative.ShowWindow(target, FrameNative.SW_RESTORE); } catch (Exception) { }
+                FrameNative.SyncPlacement(previous, target);
                 _adapter.Activate(doc);
 
                 if (previous != IntPtr.Zero && previous != target && FrameModeApplies)
@@ -1282,7 +1441,7 @@ namespace OfficeTabsAddin
             _settings.SetDetached(doc.Key, true);
             _settings.Save();
             IntPtr frame = FrameOf(doc);
-            if (frame != IntPtr.Zero) ShowFrame(frame, true);
+            if (frame != IntPtr.Zero) { ShowFrame(frame, true); RestoreTaskbarButton(frame); }
             EnsureInnerVisible(doc);
             _adapter.Activate(doc);
             UpdateDocuments(true);
@@ -1570,47 +1729,127 @@ namespace OfficeTabsAddin
 
     /// <summary>Minimal user32 surface for frame-level window management (v2.3.1).</summary>
     /// <summary>
-    /// v2.5.5: shared "the host is editing a formula" state. Tab bars sample
-    /// the Excel UI thread's focus window on their guard ticks (focus in the
-    /// formula input "EXCEL&lt;", the name box "EXCEL;" or the in-cell editor
-    /// "EDTBX" means an entry is in progress — including point mode, where
-    /// focus stays in the source frame's input line while the mouse points
-    /// into another workbook). While active, every piece of window machinery
-    /// in the add-in stands down: the WindowPos intercept passes host moves
-    /// through untouched, MaintainDock does no shifting, and tab switches
-    /// go quiet (see ActivateDocument).
+    /// v2.5.4: formula-entry state with a safety valve. Logs only the
+    /// TRANSITIONS (the 3 Dec log showed per-second sampling is noise) and
+    /// stops standing down after 60 s of continuous "editing" so a
+    /// misdetection can never freeze tab handling for good.
     /// </summary>
-    internal static class EditGate
+    internal static class FormulaEntryGuard
     {
-        private static readonly object _lock = new object();
-        private static long _lastEditTicks;
-        private static bool _loggedEngaged;
+        private static int _since;          // TickCount when this entry began, 0 = not editing
+        private static bool _expired;
 
-        public static void NoteSample(bool editing)
+        private static int _lastActive;     // TickCount of the last "editing" answer
+        private static int _endedAt;        // TickCount when entry last ended, 0 = never
+
+        /// <summary>True within 60 s after formula entry was last active (diagnostic logging).</summary>
+        public static bool Recent
         {
-            if (!editing) return;
-            lock (_lock)
-            {
-                _lastEditTicks = DateTime.UtcNow.Ticks;
-                if (!_loggedEngaged)
-                {
-                    _loggedEngaged = true;
-                    RibbonLog.Write("Edit-guard: formula entry detected — window machinery standing down");
-                }
-            }
+            get { return _lastActive != 0 && unchecked(Environment.TickCount - _lastActive) < 60000; }
         }
 
-        public static bool Active
+        /// <summary>
+        /// v2.5.11: true for a short settle window after entry ends.
+        /// Hide/show passes wait it out so rapid detected/ended
+        /// toggling cannot churn frames; tab clicks are unaffected
+        /// (they consult IsEditing, not this).
+        /// </summary>
+        public static bool JustEnded
+        {
+            get { return _endedAt != 0 && unchecked(Environment.TickCount - _endedAt) < 2000; }
+        }
+
+        public static bool IsEditing(IntPtr anyFrame)
+        {
+            bool raw = FrameNative.IsExcelTextEntry(anyFrame);
+            int now = Environment.TickCount;
+
+            if (!raw)
+            {
+                if (_since != 0)
+                {
+                    _since = 0;
+                    _expired = false;
+                    _endedAt = now == 0 ? 1 : now;
+                    RibbonLog.Write("Formula entry ended; normal window handling resumed");
+                }
+                return false;
+            }
+            if (_since == 0)
+            {
+                _since = now == 0 ? 1 : now;
+                _expired = false;
+                RibbonLog.Write("Formula entry detected; window hiding/showing paused");
+            }
+            // v2.5.5: was 60 s. Pointing at another workbook while building a
+            // formula routinely takes longer; resuming mid-entry hid the
+            // foreground frame (6 Dec 17:21). Pausing is harmless (frames stay
+            // shown, tab clicks use the quiet switch), so the valve is only
+            // there for a stuck caret and trips after 15 minutes.
+            if (!_expired && unchecked(now - _since) > 900000)
+            {
+                _expired = true;
+                RibbonLog.Write("Formula entry pause expired after 15 min; resuming window handling");
+            }
+            if (!_expired) _lastActive = now == 0 ? 1 : now;
+            return !_expired;
+        }
+    }
+
+    /// <summary>
+    /// v2.5.11: ITaskbarList — remove/restore a window's taskbar
+    /// button without hiding the window. This is what lets formula
+    /// pointing keep both frames visible while the taskbar still
+    /// shows exactly one Excel button.
+    /// </summary>
+    internal static class TaskbarNative
+    {
+        [ComImport]
+        [Guid("56FDF342-FD6D-11d0-958A-006097C9A090")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface ITaskbarList
+        {
+            void HrInit();
+            void AddTab(IntPtr hwnd);
+            void DeleteTab(IntPtr hwnd);
+            void ActivateTab(IntPtr hwnd);
+            void SetActiveAlt(IntPtr hwnd);
+        }
+
+        [ComImport]
+        [Guid("56FDF344-FD6D-11d0-958A-006097C9A090")]
+        private class TaskbarListClass { }
+
+        private static ITaskbarList _list;
+        private static bool _failed;
+
+        private static ITaskbarList List
         {
             get
             {
-                lock (_lock)
+                if (_list == null && !_failed)
                 {
-                    bool on = (DateTime.UtcNow.Ticks - _lastEditTicks) < (TimeSpan.TicksPerMillisecond * 1500);
-                    if (!on) _loggedEngaged = false;
-                    return on;
+                    try
+                    {
+                        _list = (ITaskbarList)new TaskbarListClass();
+                        _list.HrInit();
+                    }
+                    catch (Exception) { _failed = true; _list = null; }
                 }
+                return _list;
             }
+        }
+
+        public static bool DeleteTab(IntPtr hwnd)
+        {
+            try { ITaskbarList l = List; if (l == null) return false; l.DeleteTab(hwnd); return true; }
+            catch (Exception) { return false; }
+        }
+
+        public static bool AddTab(IntPtr hwnd)
+        {
+            try { ITaskbarList l = List; if (l == null) return false; l.AddTab(hwnd); return true; }
+            catch (Exception) { return false; }
         }
     }
 
@@ -1619,6 +1858,10 @@ namespace OfficeTabsAddin
         public const int SW_HIDE = 0;
         public const int SW_SHOW = 5;    // show + activate
         public const int SW_SHOWNA = 8;  // show without activating
+        public const int SW_RESTORE = 9; // un-minimize (v2.5.6)
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
@@ -1631,6 +1874,174 @@ namespace OfficeTabsAddin
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, int flags);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        // ---------------- v2.5.8: one-window illusion ----------------
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WPPOINT { public int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWPLACEMENT
+        {
+            public int length;
+            public int flags;
+            public int showCmd;
+            public WPPOINT ptMinPosition;
+            public WPPOINT ptMaxPosition;
+            public RECT rcNormalPosition;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+
+        /// <summary>
+        /// v2.5.8: every Excel document is its OWN top-level window, so when
+        /// the frames sit at different positions/sizes (restored windows,
+        /// cascaded new windows) a tab switch — and above all a pointing
+        /// session, which must keep both frames visible — looks like two
+        /// separate windows (live screenshot 9 Dec 10:06: YOUN and Hassan
+        /// overlapping at different places). The target frame takes the
+        /// placement of the frame the user was in: same state (maximized or
+        /// not) and the same rectangle, so it covers it exactly.
+        /// Returns true when something was changed.
+        /// </summary>
+        private static int _syncLogs;
+
+        public static bool SyncPlacement(IntPtr from, IntPtr to)
+        {
+            // v2.5.10: DISABLED. Forcing placements (maximize / restore / move)
+            // re-ran every pass during a session and undid the user's own
+            // minimize ("they won't go down"). Kept only so the code history is clear.
+            return false;
+#pragma warning disable 0162
+            try
+            {
+                if (from == IntPtr.Zero || to == IntPtr.Zero || from == to) return false;
+                if (!IsWindow(from) || !IsWindow(to) || IsIconic(from)) return false;
+                var a = new WINDOWPLACEMENT(); a.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
+                var b = new WINDOWPLACEMENT(); b.length = a.length;
+                if (!GetWindowPlacement(from, ref a) || !GetWindowPlacement(to, ref b)) return false;
+
+                bool fromMax = a.showCmd == 3;   // SW_SHOWMAXIMIZED
+                bool toMax = b.showCmd == 3;
+                bool changed = false;
+
+                RECT fr, tr;
+                GetWindowRect(from, out fr);
+                GetWindowRect(to, out tr);
+                if (_syncLogs < 12)
+                {
+                    _syncLogs++;
+                    RibbonLog.Write("Placement check: from 0x" + from.ToString("X") + " max=" + fromMax
+                        + " rect=" + fr.Left + "," + fr.Top + "," + fr.Right + "," + fr.Bottom
+                        + " | to 0x" + to.ToString("X") + " max=" + toMax
+                        + " rect=" + tr.Left + "," + tr.Top + "," + tr.Right + "," + tr.Bottom);
+                }
+
+                if (fromMax)
+                {
+                    if (!toMax) { ShowWindow(to, 3 /* SW_MAXIMIZE */); changed = true; }
+                    return changed;
+                }
+
+                // origin is a normal (restored) window: same rectangle (real
+                // screen coordinates — rcNormalPosition is workspace-relative)
+                if (toMax) { ShowWindow(to, 9 /* SW_RESTORE */); changed = true; GetWindowRect(to, out tr); }
+                int dl = Math.Abs(tr.Left - fr.Left), dt = Math.Abs(tr.Top - fr.Top);
+                int dw = Math.Abs((tr.Right - tr.Left) - (fr.Right - fr.Left));
+                int dh = Math.Abs((tr.Bottom - tr.Top) - (fr.Bottom - fr.Top));
+                if (dl > 2 || dt > 2 || dw > 2 || dh > 2)
+                {
+                    // SWP_NOZORDER | SWP_NOACTIVATE
+                    SetWindowPos(to, IntPtr.Zero, fr.Left, fr.Top, fr.Right - fr.Left, fr.Bottom - fr.Top, 0x0004 | 0x0010);
+                    changed = true;
+                }
+                return changed;
+            }
+            catch (Exception) { return false; }
+        }
+#pragma warning restore 0162
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+
+        /// <summary>v2.5.5: true when the window the user is working in belongs to this frame.</summary>
+        public static bool IsForegroundFrame(IntPtr frame)
+        {
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero || frame == IntPtr.Zero) return false;
+                return fg == frame || GetAncestor(fg, 2 /* GA_ROOT */) == frame;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // ---------------- v2.5.4: formula-entry probe ----------------
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct GUITHREADINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public RECT rcCaret;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+        private static bool IsExcelClass(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            var sb = new System.Text.StringBuilder(64);
+            GetClassName(hwnd, sb, sb.Capacity);
+            string cls = sb.ToString();
+            return cls.StartsWith("EXCEL", StringComparison.Ordinal) || cls == "XLMAIN";
+        }
+
+        /// <summary>
+        /// True while Excel's UI thread owns a text caret inside one of its own
+        /// windows — i.e. a cell / formula is being typed or pointed at (the
+        /// caret is absent in plain navigation; confirmed by the 3 Dec log:
+        /// caret=0 browsing, caret=1 while entering a formula).
+        /// </summary>
+        public static bool IsExcelTextEntry(IntPtr anyFrame)
+        {
+            try
+            {
+                if (anyFrame == IntPtr.Zero || !IsWindow(anyFrame)) return false;
+                uint pid;
+                uint tid = GetWindowThreadProcessId(anyFrame, out pid);
+                if (tid == 0) return false;
+                var gi = new GUITHREADINFO();
+                gi.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+                if (!GetGUIThreadInfo(tid, ref gi)) return false;
+                if (gi.hwndCaret == IntPtr.Zero) return false;
+                return IsExcelClass(gi.hwndCaret) || IsExcelClass(gi.hwndFocus);
+            }
+            catch (Exception) { return false; }
+        }
 
         // ---------------- v2.3.2: deferred-embed readiness probe ----------------
 
